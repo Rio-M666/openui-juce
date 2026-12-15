@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace {
 using juce::String;
@@ -59,7 +60,7 @@ class MorphSynth final : public juce::AudioIODeviceCallback {
     static constexpr double pi = juce::MathConstants<double>::pi;
     std::array<float, 65536> delayL {}, delayR {};
     int delayLength = 0, tap = 0;
-    double phase = 0, phaseScale = 0;
+    double phase = 0, phaseScale = 0, lfoPhase = 0, lfoScale = 0;
     float coefficient = 0, muteCoefficient = 0;
     float level = 0, pitch = 0.55f, sub = 0, wet = 0, colour = 0, gate = 0;
 
@@ -70,7 +71,7 @@ class MorphSynth final : public juce::AudioIODeviceCallback {
     }
 
 public:
-    std::atomic<float> gain {0.30f}, tone {0.55f}, subMix {0}, delayMix {0};
+    std::atomic<float> gain {0.30f}, tone {0.55f}, subMix {0}, delayMix {0}, warmthAmount {0};
     std::atomic<bool> warmth {false}, muted {false};
     std::atomic<uint64_t> blocks {0};
     std::atomic<float> peakL {0}, peakR {0}, rms {0};
@@ -81,6 +82,7 @@ public:
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override {
         const double rate = device ? device->getCurrentSampleRate() : 48000.0;
         phaseScale = pi / rate;
+        lfoScale = (2.0 * pi * 0.42) / rate;
         coefficient = float(1.0 - std::exp(-1.0 / (rate * 0.012)));
         muteCoefficient = float(1.0 - std::exp(-1.0 / (rate * 0.003)));
         delayLength = std::clamp(int(rate * 0.23), 1, int(delayL.size()));
@@ -99,7 +101,10 @@ public:
         const auto targetTone = tone.load(std::memory_order_relaxed);
         const auto targetSub = subMix.load(std::memory_order_relaxed);
         const auto targetDelay = delayMix.load(std::memory_order_relaxed);
-        const auto targetWarmth = warmth.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+        const auto targetWarmth = std::clamp(
+            std::max(warmth.load(std::memory_order_relaxed) ? 1.0f : 0.0f,
+                     warmthAmount.load(std::memory_order_relaxed)),
+            0.0f, 1.0f);
         const auto targetGate = muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
         float leftPeak = 0, rightPeak = 0, power = 0;
         for (int i = 0; i < count; ++i) {
@@ -110,24 +115,34 @@ public:
             smooth(colour, targetWarmth, coefficient);
             smooth(gate, targetGate, muteCoefficient);
 
-            phase += phaseScale * frequency(pitch);
+            lfoPhase += lfoScale;
+            if (lfoPhase >= 2 * pi)
+                lfoPhase -= 2 * pi;
+            const float lfo = float(std::sin(lfoPhase));
+            // Subtle pitch drift when ambience/delay is up so space is unmistakably audible on sustained tones.
+            const float modFreq = frequency(pitch) * (1.0f + 0.008f * wet * lfo);
+            phase += phaseScale * modFreq;
             if (phase >= 2 * pi)
                 phase -= 2 * pi;
             const float main = float(std::sin(2 * phase));
             const float second = 1 - 2 * main * main;
             const float third = main * (3 - 4 * main * main);
-            const float dry = main + colour * (0.16f * second + 0.10f * third)
-                                   + sub * 0.8f * float(std::sin(phase));
+            const float fifth = float(std::sin(3 * phase + 0.7 * lfo));
+            const float dry = main + colour * (0.36f * second + 0.24f * third)
+                                   + sub * 0.85f * float(std::sin(phase));
+            const float ambientVoice = wet * 0.45f * fifth;
 
             const float echoL = delayL[tap], echoR = delayR[tap];
-            delayL[tap] = dry + echoR * 0.48f;
-            delayR[tap] = echoL * 0.65f;
+            delayL[tap] = dry + ambientVoice + echoR * 0.56f;
+            delayR[tap] = echoL * 0.70f - ambientVoice * 0.8f;
             if (++tap == delayLength)
                 tap = 0;
 
-            const float direct = dry * (1 - 0.55f * wet);
-            const float left = limit * std::tanh(level * (direct + wet * echoL));
-            const float right = limit * std::tanh(level * (direct + wet * echoR));
+            const float stereoSpreadL = 1.0f + 0.22f * wet * lfo;
+            const float stereoSpreadR = 1.0f - 0.22f * wet * lfo;
+            const float direct = dry * (1 - 0.45f * wet);
+            const float left = limit * std::tanh(level * (direct * stereoSpreadL + wet * (echoL + ambientVoice)));
+            const float right = limit * std::tanh(level * (direct * stereoSpreadR + wet * (echoR - ambientVoice)));
             scope.push(0.5f * (left + right));
             const float l = gate * left, r = gate * right;
             for (int ch = 0; ch < channels; ++ch)
@@ -212,6 +227,146 @@ int panelHeight(const juce::Component& control) {
     return 168;
 }
 
+bool matchesAny(const String& haystack, std::initializer_list<const char*> needles) {
+    const auto lower = haystack.toLowerCase();
+    for (const auto* n : needles)
+        if (lower.contains(n))
+            return true;
+    return false;
+}
+
+float normalizeRange(double value, double lo = 0.0, double hi = 1.0, bool hasExplicitRange = false) {
+    if (!std::isfinite(value))
+        return 0.0f;
+    if (hasExplicitRange && lo < hi && std::isfinite(hi - lo))
+        return std::clamp(float((value - lo) / (hi - lo)), 0.0f, 1.0f);
+    if (value > 1.0 && value <= 100.0)
+        return std::clamp(float(value / 100.0), 0.0f, 1.0f);
+    if (value > 100.0 && value <= 2000.0)
+        return std::clamp(float((value - 140.0) / 380.0), 0.0f, 1.0f);
+    return std::clamp(float(value), 0.0f, 1.0f);
+}
+
+enum class ParamSlot { None, Gain, Tone, Sub, Delay, Warmth };
+
+ParamSlot classifyParam(const String& hint) {
+    if (matchesAny(hint, {"sub", "bass", "low", "body", "weight", "octave", "thick", "bottom", "rumble"}))
+        return ParamSlot::Sub;
+    if (matchesAny(hint, {"warm", "drive", "sat", "color", "colour", "analog", "grit", "tube", "tape",
+                          "harmonic", "character", "texture", "glow", "overdrive", "fuzz"}))
+        return ParamSlot::Warmth;
+    if (matchesAny(hint, {"delay", "ambien", "space", "reverb", "echo", "room", "width", "chorus",
+                          "air", "tail", "decay", "feedback", "bloom", "shimmer", "detune", "spread", "lush", "hall"}))
+        return ParamSlot::Delay;
+    if (matchesAny(hint, {"tone", "freq", "pitch", "cutoff", "bright", "filter", "presence",
+                          "clarity", "sparkle", "treble", "high", "resonance"}))
+        return ParamSlot::Tone;
+    if (matchesAny(hint, {"gain", "vol", "amp", "master", "loud"}))
+        return ParamSlot::Gain;
+    if (matchesAny(hint, {"wet", "mix", "depth", "size", "time", "mod"}))
+        return ParamSlot::Delay;
+    if (matchesAny(hint, {"level", "output"}))
+        return ParamSlot::Gain;
+    return ParamSlot::None;
+}
+
+bool applyNamedParam(MorphSynth& synth, const String& hint, float norm) {
+    norm = std::clamp(norm, 0.0f, 1.0f);
+    switch (classifyParam(hint)) {
+        case ParamSlot::Gain:   synth.gain.store(norm, std::memory_order_relaxed); return true;
+        case ParamSlot::Tone:   synth.tone.store(norm, std::memory_order_relaxed); return true;
+        case ParamSlot::Sub:    synth.subMix.store(norm, std::memory_order_relaxed); return true;
+        case ParamSlot::Delay:  synth.delayMix.store(norm, std::memory_order_relaxed); return true;
+        case ParamSlot::Warmth: synth.warmthAmount.store(norm, std::memory_order_relaxed); return true;
+        case ParamSlot::None:   return false;
+    }
+    return false;
+}
+
+struct ControlMeta {
+    String hint;
+    double lo = 0.0, hi = 1.0;
+    bool hasRange = false;
+};
+
+void collectControlMeta(const openui::UiNode& node, std::unordered_map<String, ControlMeta>& meta) {
+    if (node.type == "Knob" || node.type == "Slider" || node.type == "Toggle") {
+        const auto name = node.getStringProp("name");
+        const auto label = node.getStringProp("label");
+        const auto* binding = node.getBinding("value");
+        if (!binding && node.type == "Toggle")
+            binding = node.getBinding("checked");
+        const auto target = binding ? binding->target : String{};
+        double lo = node.getDoubleProp("min", 0.0), hi = node.getDoubleProp("max", 1.0);
+        const bool validRange = (node.type == "Knob" || node.type == "Slider")
+                                && lo < hi && std::isfinite(hi - lo);
+        const ControlMeta entry {name + " " + label + " " + target, validRange ? lo : 0.0, validRange ? hi : 1.0, validRange};
+        if (target.isNotEmpty())
+            meta[target] = entry;
+        if (name.isNotEmpty()) {
+            meta[name] = entry;
+            meta["$" + name] = entry;
+        }
+    }
+    for (const auto& child : node.children)
+        collectControlMeta(child, meta);
+}
+
+void syncStateObject(MorphSynth& synth, const var& state, const std::unordered_map<String, ControlMeta>& meta,
+                     bool syncAllParams, bool& sawWarmthBool, bool& sawWarmthNumeric) {
+    auto* obj = state.getDynamicObject();
+    if (!obj)
+        return;
+    for (const auto& entry : obj->getProperties()) {
+        const auto key = entry.name.toString();
+        auto val = entry.value;
+        if (auto* wrapped = val.getDynamicObject()) {
+            if (wrapped->hasProperty("value")) {
+                val = wrapped->getProperty("value");
+            } else {
+                // Nested form state container (e.g. Form("synth", ...))
+                syncStateObject(synth, val, meta, syncAllParams, sawWarmthBool, sawWarmthNumeric);
+                continue;
+            }
+        }
+        const auto it = meta.find(key);
+        const String hint = it != meta.end() ? (key + " " + it->second.hint) : key;
+        if (val.isBool()) {
+            const bool flag = static_cast<bool>(val);
+            const auto slot = classifyParam(hint);
+            if (slot == ParamSlot::Warmth) {
+                synth.warmth.store(flag, std::memory_order_relaxed);
+                sawWarmthBool = true;
+            } else if (syncAllParams && slot == ParamSlot::Sub) {
+                synth.subMix.store(flag ? 0.65f : 0.0f, std::memory_order_relaxed);
+            } else if (syncAllParams && slot == ParamSlot::Delay) {
+                synth.delayMix.store(flag ? 0.50f : 0.0f, std::memory_order_relaxed);
+            }
+            continue;
+        }
+        if (syncAllParams && (val.isInt() || val.isInt64() || val.isDouble())) {
+            const float norm = it != meta.end()
+                ? normalizeRange(static_cast<double>(val), it->second.lo, it->second.hi, it->second.hasRange)
+                : normalizeRange(static_cast<double>(val));
+            if (classifyParam(hint) == ParamSlot::Warmth)
+                sawWarmthNumeric = true;
+            applyNamedParam(synth, hint, norm);
+        }
+    }
+}
+
+void syncFrameToSynth(MorphSynth& synth, const openui::Snapshot& frame, bool syncAllParams) {
+    std::unordered_map<String, ControlMeta> meta;
+    if (frame.root)
+        collectControlMeta(*frame.root, meta);
+    bool sawWarmthBool = false, sawWarmthNumeric = false;
+    syncStateObject(synth, frame.state, meta, syncAllParams, sawWarmthBool, sawWarmthNumeric);
+    if (!sawWarmthBool && frame.state.hasProperty("$warmth"))
+        synth.warmth.store(bool(frame.state["$warmth"]), std::memory_order_relaxed);
+    if (syncAllParams && !sawWarmthNumeric)
+        synth.warmthAmount.store(0.0f, std::memory_order_relaxed);
+}
+
 class Knob final : public openui::ComponentAdapter, public juce::Slider {
     MorphSynth& synth;
     const uint64_t token;
@@ -221,11 +376,8 @@ class Knob final : public openui::ComponentAdapter, public juce::Slider {
     bool syncing = false;
 
     void publish() {
-        const auto v = std::clamp(float(getValue()), 0.0f, 1.0f);
-        if (name == "gain")  synth.gain.store(v);
-        if (name == "tone")  synth.tone.store(v);
-        if (name == "sub")   synth.subMix.store(v);
-        if (name == "delay") synth.delayMix.store(v);
+        const auto norm = std::clamp(float(valueToProportionOfLength(getValue())), 0.0f, 1.0f);
+        applyNamedParam(synth, name + " " + target + " " + getName(), norm);
     }
 
 public:
@@ -319,9 +471,10 @@ public:
         g.drawLine({centre.getPointOnCircumference(radius * 0.40f, angle),
                     centre.getPointOnCircumference(radius - 10, angle)}, 3.0f);
 
+        const float prop = std::clamp(float(valueToProportionOfLength(getValue())), 0.0f, 1.0f);
         String value(getValue(), 2);
-        if (unit == "%") value = String(juce::roundToInt(getValue() * 100)) + "%";
-        else if (unit == "Hz") value = String(juce::roundToInt(MorphSynth::frequency(float(getValue())))) + " Hz";
+        if (unit == "%") value = String(juce::roundToInt(prop * 100.0f)) + "%";
+        else if (unit == "Hz") value = String(juce::roundToInt(getMaximum() > 20.0 ? getValue() : MorphSynth::frequency(prop))) + " Hz";
         else value += unit;
         text(g, getLocalBounds().removeFromTop(22), getName(), t.textPrimary, 16, juce::Justification::centred);
         text(g, getLocalBounds().removeFromBottom(26), value, t.accent, 19, juce::Justification::centred, true);
@@ -625,13 +778,11 @@ struct Morph final : juce::Component, private juce::Timer {
             }
             if (!frame.root)
                 return;
-            audio.synth.warmth.store(bool(frame.state["$warmth"]));
-            if (!liveLlmMode && stage == 1) {
-                // Replay 直後はまだ非表示のパラメータも初期値へ戻す。
-                audio.synth.tone.store(float(frame.state["$tone"]));
-                audio.synth.subMix.store(float(frame.state["$sub"]));
-                audio.synth.delayMix.store(float(frame.state["$delay"]));
-            }
+            // In Live LLM mode (or initial Replay), sync all reactive $state / form
+            // parameters (including built-in Sliders and Toggles) directly into DSP.
+            syncFrameToSynth(audio.synth, frame, liveLlmMode || stage == 1);
+            if (!liveLlmMode && stage == 1)
+                audio.synth.warmthAmount.store(0.0f, std::memory_order_relaxed);
         };
         renderer.onHostEvent = [this](const openui::HostEvent& event) {
             hostMessage = event.kind + "\n" + event.message;
@@ -1024,6 +1175,33 @@ int selfTest() {
         app.step.onClick();
         check();
         require(app.stage == 3 && app.sameGain() && !app.due, "Manual stream");
+
+        // Verify Live LLM-style UI (built-in Sliders, custom ranges, aliased names) drives DSP atomics.
+        app.liveLlmMode = true;
+        renderer.reset();
+        renderer.pushChunk(
+            "root = Stack([amb, drv, warm])\n"
+            "$ambience = 6.0\n"
+            "$drive = 80\n"
+            "$warm = true\n"
+            "amb = Slider(\"ambience\", \"Ambience\", $ambience, 0, 10, 0.5)\n"
+            "drv = Knob(\"drive\", \"Analog Drive\", $drive, 0, 100, \"%\")\n"
+            "warm = Toggle(\"warm\", \"Tube Warmth\", $warm)\n",
+            true);
+        check();
+        require(std::abs(synth.delayMix.load() - 0.6f) < 1e-4f, "LLM Slider ambience sync");
+        require(std::abs(synth.warmthAmount.load() - 0.8f) < 1e-4f, "LLM Knob 0..100 drive sync");
+        require(synth.warmth.load(), "LLM Toggle warmth sync");
+        if (auto* ambComp = app.find("amb")) {
+            if (auto* ambSlider = dynamic_cast<juce::Slider*>(ambComp->getChildComponent(0))) {
+                ambSlider->setValue(9.0, juce::sendNotificationSync);
+                require(std::abs(synth.delayMix.load() - 0.9f) < 1e-4f, "LLM Slider user drag -> DSP");
+            } else {
+                require(false, "Missing inner juce::Slider for amb");
+            }
+        } else {
+            require(false, "Missing amb Slider");
+        }
         std::cout << "PASS morph self-test\n";
         return 0;
     } catch (const std::exception& error) {
