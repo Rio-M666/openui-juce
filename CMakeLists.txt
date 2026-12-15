@@ -56,14 +56,23 @@ add_library(openui_juce_bridge STATIC IMPORTED GLOBAL)
 set_target_properties(openui_juce_bridge PROPERTIES IMPORTED_LOCATION "${OPENUI_BRIDGE_LIB}")
 add_dependencies(openui_juce_bridge openui_juce_bridge_build)
 
-# Headless C++17 core (Session, Snapshot, Reconciler, StreamController)
+# Headless C++17 core (Session, Snapshot, Reconciler, StreamController, LlmStreamClient)
 add_library(openui_juce_core STATIC
     src/core/snapshot.cpp
     src/core/session.cpp
     src/core/reconciler.cpp
     src/core/stream_controller.cpp
+    src/core/llm_stream_client.cpp
 )
 add_library(openui::juce_core ALIAS openui_juce_core)
+
+set(OPENUI_JUCE_CURL_DEF 0)
+if(UNIX AND NOT APPLE)
+    find_package(CURL QUIET)
+    if(CURL_FOUND)
+        set(OPENUI_JUCE_CURL_DEF 1)
+    endif()
+endif()
 
 target_include_directories(openui_juce_core
     PUBLIC
@@ -73,7 +82,7 @@ target_include_directories(openui_juce_core
 target_compile_definitions(openui_juce_core
     PUBLIC
         JUCE_WEB_BROWSER=0
-        JUCE_USE_CURL=0
+        JUCE_USE_CURL=${OPENUI_JUCE_CURL_DEF}
         JUCE_JACK=0
 )
 target_link_libraries(openui_juce_core
@@ -82,6 +91,9 @@ target_link_libraries(openui_juce_core
     PRIVATE
         openui_juce_bridge
 )
+if(OPENUI_JUCE_CURL_DEF)
+    target_link_libraries(openui_juce_core PUBLIC CURL::libcurl)
+endif()
 if(APPLE)
     target_link_libraries(openui_juce_core PUBLIC "-framework Security" "-framework SystemConfiguration")
 elseif(UNIX)
@@ -122,6 +134,10 @@ if(OPENUI_JUCE_BUILD_TESTS)
         add_executable(openui_juce_gui_tests tests/gui_tests.cpp)
         target_link_libraries(openui_juce_gui_tests PRIVATE openui::juce)
         add_test(NAME openui_juce_gui_tests COMMAND openui_juce_gui_tests)
+    endif()
+    if(TARGET openui_juce AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark.cpp")
+        add_executable(openui_juce_benchmark tests/benchmark.cpp)
+        target_link_libraries(openui_juce_benchmark PRIVATE openui::juce)
     endif()
 endif()
 
