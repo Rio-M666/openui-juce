@@ -13,29 +13,26 @@ Last updated: 2026-12-15 (JST)
 
 ## Completed Milestones
 - [x] **Real-hardware audio spike** (initial local spike): incremental build 1.62–1.93s, `push_to_layout_ms=0.723ms`, `xruns=0,0`, continuous audible output, same Slider pointer & value preserved → GO with JUCE.
-- [x] **Step 1–2: Rust C ABI bridge (`rust/openui_juce_bridge`) + `include/openui_juce/bridge_c.h`**
+- [x] **Rust C ABI bridge (`rust/openui_juce_bridge`) + `include/openui_juce/bridge_c.h`**
   - `bridge_tests`: 13/13 PASS
   - `conformance_bridge` (`spec/fixtures/1.0`): 57/59 PASS, 0 FAIL, 2 SKIP (`@Upper` hook unavailable in `openui-lang 0.1.1` Runtime), 12/12 interactions PASS
-  - `oc-review` (DeepSeek Flash) audited and minor findings fixed
-- [x] **Step 3: Headless C++17 core (`openui::juce_core`)**
-  - `Session`, `Snapshot`/`UiNode`, `Reconciler`, `StreamController`
-  - `openui_juce_core_tests`: 30/30 PASS (including 19 official OpenUI 1.0 fixtures + LLVM ASan/UBSan)
-- [x] **Step 4: Native JUCE renderer (`openui::juce`)**
-  - `RendererComponent`, `ComponentRegistry`, `Theme`, 18 built-in widgets, unknown-component fallback
-  - `oc-review` caught `[CRITICAL]` self-removing widget UAF and `[MAJOR]` `Effect::Type::Wake` gap — both fixed (async deferred deletion of retired adapters + `WakeScheduler`)
+- [x] **Headless C++17 core (`openui::juce_core`) + Live LLM SSE client**
+  - `Session`, `Snapshot`/`UiNode`, `Reconciler`, `StreamController`, `LlmStreamClient` + `SseContentExtractor` + `buildOpenUiSystemPrompt`
+  - `openui_juce_core_tests`: 33/33 PASS (19 official OpenUI 1.0 fixtures + SSE/mock local HTTP server E2E + explicit vs anonymous Stable-ID regression test + LLVM ASan/UBSan)
+- [x] **Native JUCE renderer (`openui::juce`)**
+  - `RendererComponent`, `ComponentRegistry`, `Theme`, 18 built-in widgets, unknown-component fallback, deferred removal (anti-UAF), `WakeScheduler`, cached text/scrollbar layout (1,000-node layout P50: 272.6 ms -> 0.244 ms)
   - `openui_juce_gui_tests`: 11/11 PASS
-- [x] **Step 5: Examples (`minimal`, `kitchen-sink`, `morph`)**
-  - `openui_minimal --self-test`: PASS (90-line minimal host)
-  - `openui_kitchen_sink --self-test`: 9/9 PASS (3 presets × Predefined/1-char/Random + Patch + Query)
-  - `openui_morph --self-test`: PASS (custom `Knob`/`WaveformScope`/`LevelMeter`, lock-free DSP + double-buffered SPSC ring, ASan/TSan/UBSan verified, `oc-review` 0 CRITICAL / 0 MAJOR)
-- [x] **Step 6: Clean-room Release build & verification**
-  - Fresh `git clone` with zero local cache hints (`cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 2`): PASS (3m42s)
-  - `ctest`: 2/2 PASS (41/41 cases)
-  - Release latency: `kitchen-sink` 0.83–1.43 ms total (reconcile 0.028–0.076 ms); `morph` 3.64 ms (Tone insert), 7.03 ms (Sub+Delay+Presets)
-- [x] **Step 7: Submission readiness**
-  - English `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `docs/demo-script-and-submission.md`
+- [x] **Examples & External Consumer Verification**
+  - `examples/minimal` (`--self-test` PASS), `examples/kitchen-sink` (9/9 PASS + Live LLM bar), `examples/morph` (`--self-test` PASS + Live LLM bar + ASan/TSan/UBSan), `examples/external-consumer` (`PASS external-consumer integration test (nodes=3, reused=2)`)
+- [x] **Scalability Benchmark & Continuous Soak (Release)**
+  - 20 nodes: `0.387 ms` P50 (`0.515 ms` P99); 100 nodes: `1.004 ms` P50; 500 nodes: `4.556 ms` P50; 1,000 nodes: `9.357 ms` P50 (`10.258 ms` P99, layout `0.244 ms`)
+  - 15 s continuous soak (718 UI frames + 2,814 simulated 48kHz/256 audio blocks): `p50=1.694ms`, `max=13.325ms`, `sim_late_callbacks=0`
+- [x] **CI, Visuals & Submission Kit**
+  - `.github/workflows/ci.yml` (macOS arm64 + Ubuntu Linux Release matrix)
+  - `docs/assets/morph-demo.gif`, `docs/assets/morph.png`, `docs/assets/kitchen-sink.png` (real native JUCE offscreen captures)
+  - Revamped English `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `docs/demo-script-and-submission.md`
 
 ## Remaining Human Actions Before Submission
-1. Launch `./build/openui_kitchen_sink` and `./build/openui_morph` interactively on macOS (low speaker volume) to verify visuals and live audio feel firsthand.
+1. Launch `./build/openui_kitchen_sink` and `./build/openui_morph` interactively on macOS (low speaker volume; optionally test Live LLM with `OPENAI_API_KEY` or Ollama).
 2. Record the ~60-second demo video following `docs/demo-script-and-submission.md` and upload to YouTube or Loom.
 3. Submit on `https://www.burnthechat.com/submissions/` (Renderer track, repo `https://github.com/Rio-M666/openui-juce`), then publish the X (`@openuidev`) or LinkedIn (`OpenUI`) post with the build link.

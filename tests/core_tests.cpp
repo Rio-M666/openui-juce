@@ -1,11 +1,16 @@
+#include <openui_juce/llm_stream_client.h>
 #include <openui_juce/reconciler.h>
 #include <openui_juce/session.h>
 #include <openui_juce/stream_controller.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -857,6 +862,233 @@ clear = Button("Reset", @Reset($saved)))", true);
     }
 }
 
+void sseExtractorAndPrompt() {
+    SseContentExtractor extractor;
+    // Multi-byte UTF-8 and code fence split across arbitrary byte boundaries.
+    const std::string raw =
+        ": keep-alive\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"```openui\\nroot = Stack([t])\\n\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"t = Text(\\\"\xE9\x9F\xB3\xE6\xA5\xBD\\\")\\n\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"```\"}}]}\n\n"
+        "data: [DONE]\n\n";
+    String collected;
+    bool done = false;
+    for (size_t i = 0; i < raw.size(); i += 7) {
+        const auto chunkLen = std::min<size_t>(7, raw.size() - i);
+        const auto res = extractor.feedBytes(raw.data() + i, chunkLen);
+        CHECK(res.error.isEmpty());
+        collected += res.contentDelta;
+        if (res.done)
+            done = true;
+    }
+    CHECK(done);
+    const auto expected = String("root = Stack([t])\nt = Text(\"") + String::fromUTF8("\xE9\x9F\xB3\xE6\xA5\xBD") + "\")\n";
+    CHECK(collected == expected);
+
+    // Error payload extraction.
+    extractor.reset();
+    const std::string errLine = "data: {\"error\":{\"message\":\"rate limit exceeded\"}}\n";
+    const auto errRes = extractor.feedBytes(errLine.data(), errLine.size());
+    CHECK(errRes.error == "rate limit exceeded");
+
+    // System prompt generation includes component signatures and domain instructions.
+    const auto prompt = buildOpenUiSystemPrompt(
+        R"spec({"components":{"Stack":{"signature":"Stack(children: any[])"},"Knob":{"signature":"Knob(name: string, value?: $binding<number>)"}},"actions":{"Copy":{"signature":"Copy(text: string)"}}})spec",
+        "Always include Knob(\"gain\").");
+    CHECK(prompt.contains("Stack(children: any[])"));
+    CHECK(prompt.contains("Knob(name: string, value?: $binding<number>)"));
+    CHECK(prompt.contains("@Copy(text: string)"));
+    CHECK(prompt.contains("Always include Knob(\"gain\")."));
+}
+
+void llmStreamEndToEndMock() {
+    juce::StreamingSocket listener;
+    int port = 0;
+    for (int candidate = 19120; candidate < 19200; ++candidate) {
+        if (listener.createListener(candidate, "127.0.0.1")) {
+            port = candidate;
+            break;
+        }
+    }
+    CHECK(port != 0);
+
+    std::atomic<bool> stopServer{false};
+    std::atomic<int> requestCount{0};
+    std::thread server([&] {
+        while (!stopServer.load() && requestCount.load() < 2) {
+            if (listener.waitUntilReady(true, 100) <= 0)
+                continue;
+            std::unique_ptr<juce::StreamingSocket> client(listener.waitForNextConnection());
+            if (!client)
+                continue;
+            char reqBuf[4096];
+            if (client->waitUntilReady(true, 1000) > 0)
+                client->read(reqBuf, sizeof(reqBuf), false);
+            const int n = ++requestCount;
+            if (n == 1) {
+                const std::string hdr =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    "Connection: close\r\n\r\n";
+                client->write(hdr.data(), static_cast<int>(hdr.size()));
+                const char* events[] = {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"root = Stack([a, b])\\n\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"a = Text(\\\"Live\\\")\\n\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"b = Text(\\\"Stream\\\")\\n\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                };
+                for (const auto* ev : events) {
+                    client->write(ev, static_cast<int>(std::strlen(ev)));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                }
+            } else {
+                const std::string errResp =
+                    "HTTP/1.1 500 Internal Server Error\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Connection: close\r\n\r\n"
+                    "{\"error\":{\"message\":\"mock upstream failure\"}}";
+                client->write(errResp.data(), static_cast<int>(errResp.size()));
+            }
+            client->close();
+        }
+    });
+
+    const auto spec = R"({
+      "id":"mock","version":"1.0.0","root":"Stack",
+      "schema":{
+        "properties":{"Stack":{"$ref":"#/$defs/Stack"},"Text":{"$ref":"#/$defs/Text"}},
+        "$defs":{
+          "Stack":{"type":"object","properties":{"children":{"type":"array","items":{}}},"required":["children"]},
+          "Text":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}
+        }
+      }
+    })";
+    auto session = Session::create(spec);
+    CHECK(session != nullptr);
+    Reconciler reconciler;
+    std::mutex mu;
+    int chunkCallbacks = 0;
+    std::atomic<bool> done{false};
+    String err;
+
+    LlmConfig cfg;
+    cfg.baseUrl = "http://127.0.0.1:" + String(port) + "/v1";
+    cfg.model = "mock-model";
+    cfg.systemPrompt = "Output OpenUI Lang";
+    cfg.timeoutMs = 5000;
+
+    LlmStreamClient client;
+    CHECK(client.start(cfg, "hello", {
+        [&](const String& chunk) {
+            const std::lock_guard<std::mutex> lock(mu);
+            ++chunkCallbacks;
+            const auto snap = session->push(chunk, false);
+            CHECK(snap.ok);
+            reconciler.reconcile(snap.root, {});
+        },
+        [&] {
+            const std::lock_guard<std::mutex> lock(mu);
+            const auto snap = session->push({}, true);
+            CHECK(snap.ok && snap.problems.empty());
+            reconciler.reconcile(snap.root, {});
+            done.store(true);
+        },
+        [&](const String& msg) {
+            const std::lock_guard<std::mutex> lock(mu);
+            err = msg;
+            done.store(true);
+        }
+    }));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    client.cancel();
+    CHECK(done.load() && err.isEmpty());
+    CHECK(chunkCallbacks >= 2); // Incremental delivery, not batched at EOF.
+    const auto finalSnap = session->snapshot();
+    CHECK(finalSnap.root.has_value());
+    CHECK(finalSnap.root->children.size() == 2);
+    CHECK(finalSnap.root->children[0].getStringProp("text") == "Live");
+    CHECK(finalSnap.root->children[1].getStringProp("text") == "Stream");
+
+    // Verify HTTP 500 error propagation.
+    done.store(false);
+    err.clear();
+    CHECK(client.start(cfg, "fail", {
+        nullptr,
+        [&] { done.store(true); },
+        [&](const String& msg) { err = msg; done.store(true); }
+    }));
+    const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done.load() && std::chrono::steady_clock::now() < deadline2)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    client.cancel();
+    stopServer.store(true);
+    listener.close();
+    server.join();
+    CHECK(done.load() && err.contains("500"));
+}
+
+void stableIdVsAnonymousPrepend() {
+    const auto spec = R"({
+      "id":"ids","version":"1.0.0","root":"Stack",
+      "schema":{
+        "properties":{"Stack":{"$ref":"#/$defs/Stack"},"Text":{"$ref":"#/$defs/Text"},"Item":{"$ref":"#/$defs/Item"}},
+        "$defs":{
+          "Stack":{"type":"object","properties":{"children":{"type":"array","items":{}}},"required":["children"]},
+          "Text":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]},
+          "Item":{"type":"object","properties":{"key":{"type":"string"},"label":{"type":"string"}},"required":["key","label"]}
+        }
+      }
+    })";
+
+    // Case A: Explicit keys preserve exact instance tokens when prepending a new sibling.
+    {
+        auto session = Session::create(spec);
+        CHECK(session != nullptr);
+        Reconciler rec;
+        const auto s1 = session->push("root = Stack([Item(\"a\", \"A\"), Item(\"b\", \"B\")])\n", true);
+        CHECK(s1.ok && s1.root.has_value());
+        rec.reconcile(s1.root, {});
+        const auto tokenA = rec.tokenForId("stmt:root/key:a");
+        const auto tokenB = rec.tokenForId("stmt:root/key:b");
+        CHECK(tokenA.has_value() && tokenB.has_value());
+
+        const auto s2 = session->push("root = Stack([Item(\"c\", \"C\"), Item(\"a\", \"A\"), Item(\"b\", \"B\")])\n", true);
+        CHECK(s2.ok && s2.root.has_value());
+        const auto diff = rec.reconcile(s2.root, {});
+        CHECK(diff.created == 1 && diff.reused == 3 && diff.removed == 0);
+        CHECK(rec.tokenForId("stmt:root/key:a") == tokenA);
+        CHECK(rec.tokenForId("stmt:root/key:b") == tokenB);
+    }
+
+    // Case B: Anonymous nodes (no statement, no id/key/name) fall back to structural path index.
+    // Prepending shifts positional IDs deterministically without crashing or duplicating IDs.
+    {
+        auto session = Session::create(spec);
+        CHECK(session != nullptr);
+        Reconciler rec;
+        const auto s1 = session->push("root = Stack([Text(\"A\"), Text(\"B\")])\n", true);
+        CHECK(s1.ok && s1.root.has_value());
+        CHECK(s1.root->children[0].id == "stmt:root/Text[0]");
+        CHECK(s1.root->children[1].id == "stmt:root/Text[1]");
+        rec.reconcile(s1.root, {});
+        const auto slot0 = rec.tokenForId("stmt:root/Text[0]");
+
+        const auto s2 = session->push("root = Stack([Text(\"C\"), Text(\"A\"), Text(\"B\")])\n", true);
+        CHECK(s2.ok && s2.root.has_value());
+        CHECK(s2.root->children[0].id == "stmt:root/Text[0]");
+        CHECK(s2.root->children[0].getStringProp("text") == "C");
+        CHECK(s2.root->children[2].id == "stmt:root/Text[2]");
+        const auto diff = rec.reconcile(s2.root, {});
+        // Positional fallback reuses slot0 for the new element at index 0 and appends slot2.
+        CHECK(rec.tokenForId("stmt:root/Text[0]") == slot0);
+        CHECK(diff.created == 1 && diff.reused == 3 && diff.removed == 0);
+    }
+}
+
 struct Suite {
     int passed = 0;
     int failed = 0;
@@ -889,6 +1121,9 @@ int main() {
     tests.run("SingleChar and Random streaming vs batch", streaming);
     tests.run("UTF-8, lines and predefined chunks", streamBoundaries);
     tests.run("Binding edited during streaming", editWhileStreaming);
+    tests.run("SSE extractor and OpenUI system prompt", sseExtractorAndPrompt);
+    tests.run("LlmStreamClient mock HTTP SSE end-to-end", llmStreamEndToEndMock);
+    tests.run("Stable ID vs anonymous prepend boundary", stableIdVsAnonymousPrepend);
     for (auto area : {"streaming", "actions", "state"}) {
         auto cases = fixtures.getChildFile(area).findChildFiles(File::findDirectories, false, "0*");
         if (cases.isEmpty())

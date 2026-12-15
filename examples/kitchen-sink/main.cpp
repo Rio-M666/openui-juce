@@ -117,10 +117,12 @@ struct Playground final : juce::Component, private juce::Timer {
     openui::RendererComponent renderer;
     const openui::Theme& theme = renderer.theme();
     openui::StreamController stream;
+    openui::LlmStreamClient llm;
     juce::ComboBox preset, mode;
-    juce::TextButton play{"Play"}, step{"Step"}, reset{"Reset"}, patch{"Apply Patch"};
-    juce::TextEditor source, log;
-    Bounds codeArea, metricsArea, logArea, previewArea;
+    juce::TextButton play{"Play"}, step{"Step"}, reset{"Reset"}, patch{"Apply Patch"}, generate{"Generate (LLM)"};
+    juce::TextEditor promptInput, source, log;
+    Bounds llmBar, codeArea, metricsArea, logArea, previewArea;
+    bool liveLlmMode = false;
     int fetches = 0;
     bool patched = false;
 
@@ -152,8 +154,28 @@ struct Playground final : juce::Component, private juce::Timer {
             box->setSelectedId(1, juce::dontSendNotification);
             box->onChange = [this] { load(true); };
         }
-        for (auto* button : {&play, &step, &reset, &patch})
+        for (auto* button : {&play, &step, &reset, &patch, &generate})
             addAndMakeVisible(button);
+        generate.setColour(juce::TextButton::buttonColourId, theme.surfaceRaised);
+        generate.setColour(juce::TextButton::textColourOffId, theme.accent);
+        addAndMakeVisible(promptInput);
+        promptInput.setFont(juce::FontOptions(14.0f));
+        promptInput.setColour(juce::TextEditor::backgroundColourId, theme.background);
+        promptInput.setColour(juce::TextEditor::textColourId, theme.textPrimary);
+        promptInput.setColour(juce::TextEditor::outlineColourId, theme.border);
+        promptInput.setColour(juce::TextEditor::focusedOutlineColourId, theme.accent);
+        promptInput.setText("Build a release readiness checklist form with severity selector, target score slider, and summary table", false);
+        promptInput.setTextToShowWhenEmpty("Enter a prompt for Live LLM OpenUI Lang streaming...", theme.textMuted);
+        promptInput.onReturnKey = [this] { startLiveLlm(); };
+        generate.onClick = [this] {
+            if (llm.isStreaming()) {
+                llm.cancel();
+                generate.setButtonText("Generate (LLM)");
+                append(log, "Live LLM stream stopped.\n");
+            } else {
+                startLiveLlm();
+            }
+        };
         play.onClick = [this] {
             if (stream.isFinished())
                 load(false);
@@ -214,6 +236,7 @@ struct Playground final : juce::Component, private juce::Timer {
     }
 
     ~Playground() override {
+        llm.cancel();
         stopTimer();
         setLookAndFeel(nullptr);
     }
@@ -228,6 +251,9 @@ struct Playground final : juce::Component, private juce::Timer {
     }
 
     void load(bool autoplay) {
+        llm.cancel();
+        liveLlmMode = false;
+        generate.setButtonText("Generate (LLM)");
         stopTimer();
         source.clear();
         log.clear();
@@ -237,6 +263,65 @@ struct Playground final : juce::Component, private juce::Timer {
         stream.loadProgram(program().source);
         stream.setMode(speed().value);
         setPlaying(autoplay);
+    }
+
+    void startLiveLlm() {
+        auto config = openui::LlmConfig::fromEnvironment();
+        const bool defaultOpenAi = config.baseUrl.containsIgnoreCase("api.openai.com");
+        if (config.apiKey.isEmpty() && defaultOpenAi) {
+            append(log, "Live LLM requires OPENAI_API_KEY (or set OPENAI_BASE_URL for local Ollama/OpenAI-compatible server).\n"
+                        "Example: OPENAI_API_KEY=sk-... ./build/openui_kitchen_sink\n\n");
+            return;
+        }
+        const auto userPrompt = promptInput.getText().trim();
+        if (userPrompt.isEmpty())
+            return;
+        stopTimer();
+        stream.pause();
+        play.setButtonText("Play");
+        source.clear();
+        log.clear();
+        patched = false;
+        liveLlmMode = true;
+        renderer.reset();
+        config.systemPrompt = openui::buildOpenUiSystemPrompt(
+            openui::defaultLibrarySpecJson(),
+            "Return an interactive OpenUI Lang app using Stack, Card, Form, Header, Row, Metric, Badge, TextInput, Select, Toggle, Slider, Table, and Button.");
+        append(log, "Live LLM request -> " + config.model + " (" + config.baseUrl + ")\n");
+        generate.setButtonText("Stop LLM");
+        juce::Component::SafePointer<Playground> safe(this);
+        const bool started = llm.start(config, userPrompt, {
+            [safe](const String& chunk) {
+                juce::MessageManager::callAsync([safe, chunk] {
+                    if (safe == nullptr) return;
+                    append(safe->source, chunk);
+                    safe->renderer.pushChunk(chunk, false);
+                    safe->repaint();
+                });
+            },
+            [safe] {
+                juce::MessageManager::callAsync([safe] {
+                    if (safe == nullptr) return;
+                    safe->renderer.pushChunk({}, true);
+                    safe->generate.setButtonText("Generate (LLM)");
+                    append(safe->log, "Live LLM stream complete.\n\n");
+                    safe->repaint();
+                });
+            },
+            [safe](const String& err) {
+                juce::MessageManager::callAsync([safe, err] {
+                    if (safe == nullptr) return;
+                    safe->generate.setButtonText("Generate (LLM)");
+                    append(safe->log, "Live LLM error: " + err + "\n\n");
+                    safe->repaint();
+                });
+            }
+        });
+        if (!started) {
+            generate.setButtonText("Generate (LLM)");
+            append(log, "Could not start Live LLM worker thread.\n");
+        }
+        repaint();
     }
 
     void setPlaying(bool playing) {
@@ -294,7 +379,15 @@ struct Playground final : juce::Component, private juce::Timer {
         controls.removeFromLeft(66);
         mode.setBounds(controls.removeFromLeft(124));
 
-        area.removeFromTop(16);
+        area.removeFromTop(10);
+        llmBar = area.removeFromTop(34);
+        auto promptRow = llmBar;
+        generate.setBounds(promptRow.removeFromRight(138));
+        promptRow.removeFromRight(8);
+        promptRow.removeFromLeft(74);
+        promptInput.setBounds(promptRow);
+
+        area.removeFromTop(12);
         auto left = area.removeFromLeft(juce::roundToInt((area.getWidth() - 16) * 0.4f));
         area.removeFromLeft(16);
         previewArea = area;
@@ -324,6 +417,9 @@ struct Playground final : juce::Component, private juce::Timer {
         g.drawText("Streaming Playground", 0, 10, getWidth() - 20, 40, juce::Justification::centredRight);
         for (auto* box : {&preset, &mode})
             g.drawText(box->getName(), box->getX() - 52, box->getY(), 52, box->getHeight(), juce::Justification::centredLeft);
+        g.setFont(juce::FontOptions(13.5f, juce::Font::bold));
+        g.setColour(theme.accent);
+        g.drawText("Live LLM", llmBar.getX(), llmBar.getY(), 70, llmBar.getHeight(), juce::Justification::centredLeft);
 
         const auto panel = [&](Bounds bounds, const String& name, const String& detail = {}) {
             const auto rect = bounds.toFloat().reduced(0.5f);
@@ -340,7 +436,9 @@ struct Playground final : juce::Component, private juce::Timer {
             g.setFont(mono(13.5f));
             g.drawText(detail, header, juce::Justification::centredRight);
         };
-        panel(codeArea, "OpenUI Lang", "chunk " + String(stream.currentIndex()) + " / " + String(stream.totalChunks()));
+        panel(codeArea, "OpenUI Lang",
+              liveLlmMode ? (llm.isStreaming() ? "Live LLM streaming" : "Live LLM")
+                          : "chunk " + String(stream.currentIndex()) + " / " + String(stream.totalChunks()));
         g.fillRect(codeArea.getX() + 1, codeArea.getY() + 34,
                    juce::roundToInt((codeArea.getWidth() - 2) * stream.progress()), 2);
         panel(metricsArea, "Render metrics");

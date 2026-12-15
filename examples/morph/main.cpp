@@ -528,12 +528,14 @@ struct Morph final : juce::Component, private juce::Timer {
     AudioOutput audio;
     openui::RendererComponent renderer;
     const openui::Theme& theme = renderer.theme();
-    juce::TextButton step {"Stream Next"}, automatic {"Auto Stream"}, replay {"Replay"}, mute {"Mute"};
-    juce::TextEditor source;
-    Bounds top, code, telemetry;
+    openui::LlmStreamClient llm;
+    juce::TextButton step {"Stream Next"}, automatic {"Auto Stream"}, replay {"Replay"}, mute {"Mute"}, generate {"Generate (LLM)"};
+    juce::TextEditor promptInput, source;
+    Bounds top, llmBar, code, telemetry;
     juce::Component::SafePointer<juce::Component> initialGain;
     openui::RenderMetrics lastPush;
     String hostMessage;
+    bool liveLlmMode = false;
     size_t stage = 0;
     double due = 0;
 
@@ -542,12 +544,32 @@ struct Morph final : juce::Component, private juce::Timer {
             if (stage == 1 && !due)
                 schedule();
         })) {
-        for (auto* button : {&step, &automatic, &replay, &mute}) {
+        for (auto* button : {&step, &automatic, &replay, &mute, &generate}) {
             addAndMakeVisible(button);
             button->setColour(juce::TextButton::buttonColourId, theme.surfaceRaised);
             button->setColour(juce::TextButton::textColourOffId, theme.textPrimary);
             button->setColour(juce::ComboBox::outlineColourId, theme.border);
         }
+        generate.setColour(juce::TextButton::textColourOffId, theme.accent);
+        addAndMakeVisible(promptInput);
+        promptInput.setFont(juce::FontOptions(14.0f));
+        promptInput.setColour(juce::TextEditor::backgroundColourId, theme.background);
+        promptInput.setColour(juce::TextEditor::textColourId, theme.textPrimary);
+        promptInput.setColour(juce::TextEditor::outlineColourId, theme.border);
+        promptInput.setColour(juce::TextEditor::focusedOutlineColourId, theme.accent);
+        promptInput.setText("Make this sound warmer and give me controls to adjust the ambience", false);
+        promptInput.setTextToShowWhenEmpty("Prompt an OpenAI-compatible LLM to morph this synth UI live...", theme.textMuted);
+        promptInput.onReturnKey = [this] { startLiveLlm(); };
+        generate.onClick = [this] {
+            if (llm.isStreaming()) {
+                llm.cancel();
+                generate.setButtonText("Generate (LLM)");
+                hostMessage = "Live LLM stopped. Audio never stopped.";
+                repaint(code);
+            } else {
+                startLiveLlm();
+            }
+        };
         step.setColour(juce::TextButton::buttonColourId, theme.accent);
         step.setColour(juce::TextButton::textColourOffId, theme.accentText);
         step.onClick = [this] {
@@ -564,6 +586,9 @@ struct Morph final : juce::Component, private juce::Timer {
             repaint(code);
         };
         replay.onClick = [this] {
+            llm.cancel();
+            liveLlmMode = false;
+            generate.setButtonText("Generate (LLM)");
             due = 0;
             stage = 0;
             hostMessage.clear();
@@ -613,6 +638,78 @@ struct Morph final : juce::Component, private juce::Timer {
         setSize(1220, 820);
         pushNext();
         startTimerHz(30);
+    }
+
+    ~Morph() override {
+        llm.cancel();
+        stopTimer();
+    }
+
+    void startLiveLlm() {
+        auto config = openui::LlmConfig::fromEnvironment();
+        const bool defaultOpenAi = config.baseUrl.containsIgnoreCase("api.openai.com");
+        if (config.apiKey.isEmpty() && defaultOpenAi) {
+            hostMessage = "Set OPENAI_API_KEY (or OPENAI_BASE_URL for Ollama) to stream live LLM UI.";
+            repaint(code);
+            return;
+        }
+        const auto userPrompt = promptInput.getText().trim();
+        if (userPrompt.isEmpty())
+            return;
+        due = 0;
+        automatic.setButtonText("Auto Stream");
+        liveLlmMode = true;
+        hostMessage = "Streaming from " + config.model + " (audio keeps running)...";
+        source.clear();
+        // Reset UI only; AudioOutput stays untouched so the audio stream never stops.
+        renderer.reset();
+        config.systemPrompt = openui::buildOpenUiSystemPrompt(
+            librarySpec(),
+            "You are controlling a live JUCE audio synthesizer. Always keep WaveformScope and LevelMeter in a Row, "
+            "and use Knob with names \"gain\", \"tone\", \"sub\", \"delay\" bound to $gain, $tone, $sub, $delay (0..1), "
+            "plus Toggle(\"warmth\", \"Analog Warmth\", $warmth) and preset Button actions using @Set(...). "
+            "Choose sensible initial values matching the user's request.");
+        generate.setButtonText("Stop LLM");
+        juce::Component::SafePointer<Morph> safe(this);
+        const bool started = llm.start(config, userPrompt, {
+            [safe](const String& chunk) {
+                juce::MessageManager::callAsync([safe, chunk] {
+                    if (safe == nullptr) return;
+                    safe->renderer.pushChunk(chunk, false);
+                    safe->lastPush = safe->renderer.lastMetrics();
+                    if (safe->initialGain == nullptr)
+                        safe->initialGain = safe->find("gainKnob");
+                    safe->source.setColour(juce::TextEditor::textColourId, safe->theme.accent);
+                    safe->source.moveCaretToEnd();
+                    safe->source.insertTextAtCaret(chunk);
+                    safe->source.moveCaretToEnd();
+                    safe->repaint();
+                });
+            },
+            [safe] {
+                juce::MessageManager::callAsync([safe] {
+                    if (safe == nullptr) return;
+                    safe->renderer.pushChunk({}, true);
+                    safe->lastPush = safe->renderer.lastMetrics();
+                    safe->generate.setButtonText("Generate (LLM)");
+                    safe->hostMessage = "Live LLM UI ready. Audio never stopped.";
+                    safe->repaint();
+                });
+            },
+            [safe](const String& err) {
+                juce::MessageManager::callAsync([safe, err] {
+                    if (safe == nullptr) return;
+                    safe->generate.setButtonText("Generate (LLM)");
+                    safe->hostMessage = "LLM error: " + err;
+                    safe->repaint();
+                });
+            }
+        });
+        if (!started) {
+            generate.setButtonText("Generate (LLM)");
+            hostMessage = "Could not start LLM stream.";
+        }
+        repaint();
     }
 
     juce::Component* find(const String& name) const {
@@ -670,6 +767,12 @@ struct Morph final : juce::Component, private juce::Timer {
             button->setBounds(controls.removeFromRight(button == &mute || button == &replay ? 82 : 116));
             controls.removeFromRight(9);
         }
+        llmBar = area.removeFromTop(compact ? 42 : 46);
+        auto promptRow = llmBar.reduced(22, 6);
+        generate.setBounds(promptRow.removeFromRight(138));
+        promptRow.removeFromRight(10);
+        promptRow.removeFromLeft(78);
+        promptInput.setBounds(promptRow);
         telemetry = area.removeFromBottom(compact ? 56 : 64);
         area.reduce(22, compact ? 8 : 16);
         code = area.removeFromLeft(juce::roundToInt((area.getWidth() - 22) * 0.32));
@@ -681,11 +784,14 @@ struct Morph final : juce::Component, private juce::Timer {
         g.fillAll(theme.background);
         g.setColour(theme.surface);
         g.fillRect(top);
+        g.fillRect(llmBar);
         g.fillRect(telemetry);
         g.fillRoundedRectangle(code.toFloat(), theme.cornerRadius);
         g.setColour(theme.border);
         g.drawHorizontalLine(top.getBottom() - 1, 0, float(getWidth()));
+        g.drawHorizontalLine(llmBar.getBottom() - 1, 0, float(getWidth()));
         g.drawHorizontalLine(telemetry.getY(), 0, float(getWidth()));
+        text(g, llmBar.reduced(22, 0).removeFromLeft(74), "LIVE LLM", theme.accent, 13, juce::Justification::centredLeft, true);
         g.drawRoundedRectangle(code.toFloat().reduced(0.5f), theme.cornerRadius, 1);
         g.drawHorizontalLine(code.getY() + 42, float(code.getX()), float(code.getRight()));
         g.drawHorizontalLine(code.getBottom() - 70, float(code.getX()), float(code.getRight()));
@@ -706,7 +812,9 @@ struct Morph final : juce::Component, private juce::Timer {
             text(g, title.withTrimmedLeft(12), "Device unavailable", colour, 14);
 
         auto line = code.reduced(16, 0).removeFromTop(42);
-        text(g, line.removeFromRight(101), "CHUNK " + String(int(stage)) + " / 3",
+        text(g, line.removeFromRight(116),
+             liveLlmMode ? (llm.isStreaming() ? "LIVE STREAM" : "LIVE LLM")
+                         : "CHUNK " + String(int(stage)) + " / 3",
              theme.accent, 13, juce::Justification::centredRight, true);
         text(g, line, "OpenUI Lang", theme.textPrimary, 17);
         auto info = code.reduced(16, 0).removeFromBottom(70);

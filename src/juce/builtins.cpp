@@ -174,12 +174,30 @@ private:
 class TextBlock final : public NativeAdapter {
 public:
     void update(const UiNode& node, const RenderContext& ctx) override {
-        theme_ = ctx.theme;
         const auto variant = node.getStringProp("variant");
-        error_ = node.type == "ErrorBanner";
+        const bool nextError = node.type == "ErrorBanner";
         const bool header = node.type == "Header";
         const auto title = node.getStringProp("title");
-        const auto text = node.getStringProp(header ? "subtitle" : error_ ? "message" : "text");
+        const auto text = node.getStringProp(header ? "subtitle" : nextError ? "message" : "text");
+        const bool unchanged = initialized_
+            && error_ == nextError
+            && header_ == header
+            && lastVariant_ == variant
+            && lastTitle_ == title
+            && lastText_ == text
+            && theme_.textPrimary == ctx.theme.textPrimary
+            && theme_.textMuted == ctx.theme.textMuted
+            && theme_.danger == ctx.theme.danger;
+        theme_ = ctx.theme;
+        if (unchanged)
+            return;
+
+        initialized_ = true;
+        error_ = nextError;
+        header_ = header;
+        lastVariant_ = variant;
+        lastTitle_ = title;
+        lastText_ = text;
         setName(header ? title : text);
         content_.clear();
         content_.setLineSpacing(2.0f);
@@ -228,7 +246,10 @@ private:
     juce::AttributedString content_;
     mutable juce::TextLayout layout_;
     mutable int cachedWidth_ = -1;
+    bool initialized_ = false;
     bool error_ = false;
+    bool header_ = false;
+    String lastVariant_, lastTitle_, lastText_;
 };
 
 class Badge final : public NativeAdapter {

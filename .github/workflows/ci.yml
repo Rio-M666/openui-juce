@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64 (Release)
+            os: macos-14
+            linux: false
+          - name: Ubuntu Linux (Release)
+            os: ubuntu-latest
+            linux: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux JUCE & build dependencies
+        if: matrix.linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            pkg-config \
+            libasound2-dev \
+            libcurl4-openssl-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libx11-dev \
+            libxcomposite-dev \
+            libxcursor-dev \
+            libxext-dev \
+            libxinerama-dev \
+            libxrandr-dev \
+            libxrender-dev \
+            xvfb
+
+      - name: Install macOS Ninja
+        if: ${{ !matrix.linux }}
+        run: brew install ninja
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/openui_juce_bridge/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/openui_juce_bridge/Cargo.lock') }}
+
+      - name: Run Rust C ABI & OpenUI 1.0 Conformance tests
+        run: |
+          cargo test --manifest-path rust/openui_juce_bridge/Cargo.toml --locked -j 2 -- --nocapture
+
+      - name: Configure & Build openui-juce (Release)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+
+      - name: Run C++ Core & JUCE GUI tests + Example self-tests
+        run: |
+          if [ "${{ matrix.linux }}" = "true" ]; then
+            xvfb-run -a ctest --test-dir build --output-on-failure -V
+            xvfb-run -a ./build/openui_minimal --self-test
+            xvfb-run -a ./build/openui_kitchen_sink --self-test
+            xvfb-run -a ./build/openui_morph --self-test
+          else
+            ctest --test-dir build --output-on-failure -V
+            ./build/openui_minimal --self-test
+            ./build/openui_kitchen_sink --self-test
+            ./build/openui_morph --self-test
+          fi
+
+      - name: Verify third-party external CMake host integration
+        run: |
+          cmake -S examples/external-consumer -B build-external -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DFETCHCONTENT_SOURCE_DIR_JUCE="$PWD/build/_deps/juce-src"
+          cmake --build build-external --parallel 2
+          if [ "${{ matrix.linux }}" = "true" ]; then
+            xvfb-run -a ./build-external/external_host_app
+          else
+            ./build-external/external_host_app
+          fi

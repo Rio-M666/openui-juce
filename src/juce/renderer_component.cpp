@@ -401,12 +401,18 @@ void RendererComponent::resized() {
 void RendererComponent::updateLayout() {
     contentHost_.theme = theme_;
     viewport_.getVerticalScrollBar().setColour(juce::ScrollBar::thumbColourId, theme_.border);
-    // Measure before changing bounds: a visible scrollbar must not cause
-    // a full-width resize and a second layout on each drag notification.
-    int width = juce::jmax(1, viewport_.getWidth());
-    if (auto* root = contentHost_.rootAdapter)
-        if (root->preferredHeight(width) > viewport_.getHeight())
-            width -= viewport_.getScrollBarThickness();
+    const int fullWidth = juce::jmax(1, viewport_.getWidth());
+    const int slimWidth = juce::jmax(1, fullWidth - viewport_.getScrollBarThickness());
+    int width = fullWidth;
+    if (auto* root = contentHost_.rootAdapter) {
+        // Check slimWidth first when already overflowing so child text caches
+        // do not ping-pong between fullWidth and slimWidth every frame.
+        if (contentHost_.getHeight() > viewport_.getHeight()) {
+            width = root->preferredHeight(slimWidth) > viewport_.getHeight() ? slimWidth : fullWidth;
+        } else if (root->preferredHeight(fullWidth) > viewport_.getHeight()) {
+            width = slimWidth;
+        }
+    }
     contentHost_.relayout(width);
     contentHost_.repaint();
 }
