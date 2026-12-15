@@ -440,4 +440,8 @@ void RendererComponent::ContentHost::resized() {
     }
 }
 
+#if !JUCE_MAC
+void activateNativeGuiApplication() {}
+#endif
+
 } // namespace openui

@@ -77,18 +77,21 @@ public:
             setApplicationReturnValue(passed ? 0 : 1);
             return quit();
         }
+        if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr)
+            openui::activateNativeGuiApplication();
         window = std::make_unique<Window>();
         auto* greeting = new Greeting();
         window->setContentOwned(greeting, true);
         window->centreWithSize(window->getWidth(), window->getHeight());
         window->setVisible(true);
-       #if JUCE_MAC
         if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr) {
-            juce::Process::setDockIconVisible(true);
-            juce::Process::makeForegroundProcess();
-            window->toFront(true);
+            juce::Component::SafePointer<Window> safeWin(window.get());
+            juce::MessageManager::callAsync([safeWin] {
+                openui::activateNativeGuiApplication();
+                if (safeWin != nullptr)
+                    safeWin->toFront(true);
+            });
         }
-       #endif
         greeting->play();
     }
     void shutdown() override { window.reset(); }

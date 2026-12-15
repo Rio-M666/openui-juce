@@ -107,6 +107,9 @@ if(OPENUI_JUCE_BUILD_GUI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/juce/render
         src/juce/builtins.cpp
         src/juce/renderer_component.cpp
     )
+    if(APPLE)
+        target_sources(openui_juce PRIVATE src/juce/platform_mac.mm)
+    endif()
     add_library(openui::juce ALIAS openui_juce)
     target_include_directories(openui_juce
         PUBLIC

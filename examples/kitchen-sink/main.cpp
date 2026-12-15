@@ -721,13 +721,14 @@ class KitchenSinkApp final : public juce::JUCEApplication {
                 centreWithSize(juce::jlimit(940, 1240, area.getWidth()), juce::jlimit(640, 820, area.getHeight()));
             }
             setVisible(true);
-           #if JUCE_MAC
             if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr) {
-                juce::Process::setDockIconVisible(true);
-                juce::Process::makeForegroundProcess();
-                toFront(true);
+                juce::Component::SafePointer<Window> safeWin(this);
+                juce::MessageManager::callAsync([safeWin] {
+                    openui::activateNativeGuiApplication();
+                    if (safeWin != nullptr)
+                        safeWin->toFront(true);
+                });
             }
-           #endif
             app->setPlaying(true);
         }
         void closeButtonPressed() override { juce::JUCEApplication::quit(); }
@@ -742,6 +743,8 @@ public:
             setApplicationReturnValue(selfTest());
             return quit();
         }
+        if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr)
+            openui::activateNativeGuiApplication();
         window = std::make_unique<Window>();
     }
     void shutdown() override { window.reset(); }

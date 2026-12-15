@@ -133,4 +133,11 @@ private:
     juce::Component::SafePointer<RendererComponent> safeSelf_;
 };
 
+/**
+ * Promote a plain CLI-launched JUCE binary on macOS to a regular foreground GUI
+ * application so native TextEditor controls receive keyboard and IME focus.
+ * Safe no-op on non-macOS platforms.
+ */
+void activateNativeGuiApplication();
+
 } // namespace openui

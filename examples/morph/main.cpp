@@ -1048,11 +1048,12 @@ class MorphApp final : public juce::JUCEApplication {
             setResizeLimits(960, 640, 3000, 2000);
             centreWithSize(juce::jlimit(960, 1220, area.getWidth()), juce::jlimit(640, 820, area.getHeight()));
             setVisible(true);
-           #if JUCE_MAC
-            juce::Process::setDockIconVisible(true);
-            juce::Process::makeForegroundProcess();
-            toFront(true);
-           #endif
+            juce::Component::SafePointer<Window> safeWin(this);
+            juce::MessageManager::callAsync([safeWin] {
+                openui::activateNativeGuiApplication();
+                if (safeWin != nullptr)
+                    safeWin->toFront(true);
+            });
         }
         void closeButtonPressed() override { juce::JUCEApplication::quit(); }
     };
@@ -1067,6 +1068,8 @@ public:
             setApplicationReturnValue(selfTest());
             return quit();
         }
+        if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr)
+            openui::activateNativeGuiApplication();
         window = std::make_unique<Window>(options.contains("--simulate"));
     }
     void shutdown() override { window.reset(); }
