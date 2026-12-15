@@ -915,7 +915,7 @@ void llmStreamEndToEndMock() {
     std::atomic<bool> stopServer{false};
     std::atomic<int> requestCount{0};
     std::thread server([&] {
-        while (!stopServer.load() && requestCount.load() < 4) {
+        while (!stopServer.load() && requestCount.load() < 7) {
             if (listener.waitUntilReady(true, 100) <= 0)
                 continue;
             std::unique_ptr<juce::StreamingSocket> client(listener.waitForNextConnection());
@@ -956,7 +956,7 @@ void llmStreamEndToEndMock() {
                     "Connection: close\r\n\r\n"
                     "data: {\"choices\":[{\"delta\":{\"content\":\"root = Stack([a])\\n\"}}]}\n\n";
                 client->write(truncResp.data(), static_cast<int>(truncResp.size()));
-            } else {
+            } else if (n == 4) {
                 const std::string bigResp =
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
@@ -964,6 +964,35 @@ void llmStreamEndToEndMock() {
                     "data: {\"choices\":[{\"delta\":{\"content\":\"01234567890123456789012345678901234567890123456789\"}}]}\n\n"
                     "data: [DONE]\n\n";
                 client->write(bigResp.data(), static_cast<int>(bigResp.size()));
+            } else if (n == 5) {
+                const std::string lengthResp =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Connection: close\r\n\r\n"
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"root = Stack([a])\\n\"},\"finish_reason\":\"length\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                client->write(lengthResp.data(), static_cast<int>(lengthResp.size()));
+            } else if (n == 6) {
+                // Slow stream intended to be cancelled mid-flight and superseded by request #7.
+                const std::string hdr =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Connection: close\r\n\r\n";
+                client->write(hdr.data(), static_cast<int>(hdr.size()));
+                const char* ev1 = "data: {\"choices\":[{\"delta\":{\"content\":\"STALE_A\"}}]}\n\n";
+                client->write(ev1, static_cast<int>(std::strlen(ev1)));
+                for (int i = 0; i < 20 && !stopServer.load(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                const char* ev2 = "data: {\"choices\":[{\"delta\":{\"content\":\"STALE_LATE\"}}]}\n\n";
+                client->write(ev2, static_cast<int>(std::strlen(ev2)));
+            } else {
+                const std::string freshResp =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Connection: close\r\n\r\n"
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"FRESH_B\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                client->write(freshResp.data(), static_cast<int>(freshResp.size()));
             }
             client->close();
         }
@@ -1072,10 +1101,63 @@ void llmStreamEndToEndMock() {
     const auto genBeforeCancel = client.currentGeneration();
     client.cancel();
     CHECK(client.currentGeneration() > genBeforeCancel);
+    CHECK(done.load() && err.containsIgnoreCase("maximum allowed size"));
+
+    // Verify finish_reason=length is reported as truncation error, not silent success.
+    done.store(false);
+    err.clear();
+    CHECK(client.start(cfg, "length", {
+        nullptr,
+        [&] { done.store(true); },
+        [&](const String& msg) { err = msg; done.store(true); }
+    }));
+    const auto deadline5 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done.load() && std::chrono::steady_clock::now() < deadline5)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    client.cancel();
+    CHECK(done.load() && err.containsIgnoreCase("finish_reason=length"));
+
+    // Verify rapid cancel & restart isolates per-request buffers without stale contamination.
+    {
+        std::atomic<bool> sawFirstA{false};
+        std::atomic<bool> staleAfterCancel{false};
+        std::atomic<bool> doneB{false};
+        String receivedB;
+        std::mutex bMu;
+        CHECK(client.start(cfg, "slowA", {
+            [&](const String& c) {
+                if (c.contains("STALE_A")) sawFirstA.store(true);
+                if (c.contains("STALE_LATE")) staleAfterCancel.store(true);
+            },
+            nullptr,
+            nullptr
+        }));
+        const auto waitA = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!sawFirstA.load() && std::chrono::steady_clock::now() < waitA)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(sawFirstA.load());
+
+        // Immediately supersede slowA with freshB.
+        CHECK(client.start(cfg, "freshB", {
+            [&](const String& c) {
+                const std::lock_guard<std::mutex> lock(bMu);
+                receivedB += c;
+            },
+            [&] { doneB.store(true); },
+            [&](const String& msg) { err = msg; doneB.store(true); }
+        }));
+        const auto waitB = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!doneB.load() && std::chrono::steady_clock::now() < waitB)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        client.cancel();
+        CHECK(doneB.load());
+        CHECK(!staleAfterCancel.load());
+        CHECK(receivedB == "FRESH_B");
+    }
+
     stopServer.store(true);
     listener.close();
     server.join();
-    CHECK(done.load() && err.containsIgnoreCase("maximum allowed size"));
 }
 
 void stableIdVsAnonymousPrepend() {

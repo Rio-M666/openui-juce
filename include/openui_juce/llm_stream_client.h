@@ -43,12 +43,14 @@ public:
     Result finish();
     bool sawTerminalSignal() const noexcept { return sawTerminalSignal_; }
     bool sawAnyEvent() const noexcept { return sawAnyEvent_; }
+    const juce::String& finishReason() const noexcept { return finishReason_; }
 
 private:
     juce::String stripFenceDelta(const juce::String& rawDelta);
 
     juce::String lineBuffer_;
     juce::String fenceBuffer_;
+    juce::String finishReason_;
     bool sawFirstLine_ = false;
     bool insideFence_ = false;
     bool finished_ = false;

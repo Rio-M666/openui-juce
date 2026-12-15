@@ -187,7 +187,7 @@ pub unsafe extern "C" fn openui_session_push_patch(
     len: usize,
     is_final: bool,
 ) -> Output {
-    call(handle, |s| Ok(s.push_patch(text(chunk, len)?, is_final)))
+    call(handle, |s| s.push_patch(text(chunk, len)?, is_final))
 }
 
 #[no_mangle]

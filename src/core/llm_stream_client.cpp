@@ -165,8 +165,10 @@ SseContentExtractor::Result SseContentExtractor::feedBytes(const char* data, siz
             continue; // e.g. usage-only events
         const auto& first = choices->getReference(0);
         const auto& finishReason = first["finish_reason"];
-        if (finishReason.isString() && finishReason.toString().isNotEmpty())
+        if (finishReason.isString() && finishReason.toString().isNotEmpty()) {
+            finishReason_ = finishReason.toString();
             sawTerminalSignal_ = true;
+        }
         const auto& reasoning = first["delta"]["reasoning_content"];
         if (reasoning.isString())
             result.reasoningDelta += reasoning.toString();
@@ -322,6 +324,11 @@ private:
             if (result.error.isNotEmpty())
                 return result.error;
             if (result.done) {
+                const auto& reason = extractor.finishReason();
+                if (reason.equalsIgnoreCase("length"))
+                    return "LLM output truncated (finish_reason=length)";
+                if (reason.equalsIgnoreCase("content_filter"))
+                    return "LLM output blocked (finish_reason=content_filter)";
                 if (!extractor.sawTerminalSignal())
                     return "LLM stream disconnected before completion";
                 return {};

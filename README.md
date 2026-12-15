@@ -24,11 +24,11 @@ Most generative UI stops at the browser. Real-time desktop and audio software in
 
 Using the MIT-licensed [`openui-lang`](https://github.com/wenod/openui-lang) Rust parser/runtime for OpenUI Lang evaluation, **`openui-juce`'s own engineering contribution** is the native real-time rendering and streaming lifecycle layer on top:
 
-1. **State-Preserving Live LLM Streaming Patches (`pushPatchChunk` / `cancelPatchStream`)**: Feeds the live program (`currentSource()`) back into follow-up LLM prompts and merges complete streamed lines onto the active session in place—so **even live AI edits preserve existing widget pointers (`same_ptr=YES`), active drags, user edits, and audio callbacks**, with clean rollback on cancel or network error.
+1. **State-Preserving Live LLM Streaming Patches (`pushPatchChunk` / `cancelPatchStream`)**: Feeds the live program (`currentSource()`) back into follow-up LLM prompts and merges complete streamed lines onto the active session in place—preserving surviving widget pointers (`same_ptr=YES`), active drags, user edits, and audio callbacks whenever stable IDs and types remain in the tree, and restoring the pre-patch program source on cancel, truncation (`finish_reason=length`), or network error.
 2. **Stable-ID Tree Reconciler (`openui::Reconciler`)**: UI-framework-independent C++17 diffing by `(stable_id, type)` with bottom-up teardown, type replacement, deterministic duplicate-ID disambiguation, and zero spurious reparent/resize calls.
 3. **Hardened Rust ↔ C++17 C ABI Bridge (`bridge_c.h`)**: Panic-safe (`catch_unwind`) FFI preserving statement IDs, streaming `partial` flags, `$binding` values, indexed `Action` plans, validation rules, and `Effect` streams (`Event` / `Fetch` / `Wake` / `Redraw`).
 4. **18 Built-In Native JUCE Widgets + Extensible `ComponentRegistry`**: Drop-in `openui::RendererComponent` with a studio-dark `Theme`, unknown-component diagnostic fallback (`spec §10`), deferred async teardown of self-removing widgets (anti-UAF), reentrant FIFO effect queuing, and a 5-line API to register custom C++ controls.
-5. **Production-Hardened Native SSE Client (`openui::LlmStreamClient`)**: Zero-extra-dependency OpenAI-compatible SSE client (`POST /chat/completions`, `stream: true`) with monotonic request generation tokens (rejecting stale async events across stop/restart), non-blocking cancellation, unexpected-disconnect detection, response byte-cap protection, burst chunk coalescing, and instant zero-API-key offline replay.
+5. **Production-Hardened Native SSE Client (`openui::LlmStreamClient`)**: Zero-extra-dependency OpenAI-compatible SSE client (`POST /chat/completions`, `stream: true`) with per-request isolated chunk buffers, monotonic request generation tokens (rejecting stale async events across stop/restart), non-blocking cancellation, unexpected-disconnect and `finish_reason=length` truncation detection, response byte-cap protection, and instant zero-API-key offline replay.
 
 ---
 
@@ -176,8 +176,9 @@ All 18 built-in OpenUI widgets (plus spec §10 unknown-component fallback and ho
 | 3 | Anonymous node (no statement, no key/name) | `<parent>/<Type>[<index>]` | **Positional fallback** (like React index keys): deterministic and crash-safe, but prepending shifts positional slots |
 
 **Explicit boundaries**:
-- Duplicate IDs anywhere in a tree are deterministically disambiguated (`#2`, `#3`, ...) to guarantee crash- and overwrite-safety rather than logical identity across arbitrary reordering.
-- Reusing an `(id, type)` pair preserves the native widget instance and updates its props in place (when not mid-drag/focused); changing a node's component type cleanly retires the old adapter via deferred async deletion and mounts the new widget.
+- **Conditions for instance reuse**: A native widget instance (and active drag/focus) is preserved when (1) its Stable-ID is kept, (2) its component type is unchanged, and (3) the node remains present in the tree across intermediate frames.
+- **Duplicate IDs**: Duplicate IDs anywhere in a tree are deterministically disambiguated (`#2`, `#3`, ...) to guarantee crash- and overwrite-safety rather than logical identity across arbitrary reordering.
+- **Type replacement & patch restore**: Changing a node's component type cleanly retires the old adapter via deferred async deletion and mounts the new widget. `cancelPatchStream()` / rejected final patches restore the pre-patch program source and reuse surviving stable-ID nodes (widgets removed mid-stream are recreated on restore, and host side effects are not transactionally rolled back).
 
 ---
 

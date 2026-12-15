@@ -516,4 +516,13 @@ fn streaming_patch_preserves_state_and_cancels_cleanly() {
 
     let committed = take(openui_session_source(c.0));
     assert!(committed.contains("b = Text($sub)"), "{committed}");
+
+    // Finalized patch with truncated/unclosed syntax restores previous committed program and returns ok=false.
+    let bad_fin = push_patch("c = Text(\"unclosed", true);
+    assert_eq!(bad_fin["ok"], false);
+    assert_eq!(bad_fin["streaming"], false);
+    assert_eq!(children(&bad_fin).as_array().unwrap().len(), 2);
+    assert_eq!(bad_fin["state"]["$gain"], 0.75);
+    let after_bad = take(openui_session_source(c.0));
+    assert_eq!(after_bad, committed);
 }

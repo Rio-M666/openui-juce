@@ -101,7 +101,7 @@ impl Session {
     /// Incrementally stream an OpenUI edit patch onto the current program while
     /// preserving live runtime state, existing statement IDs, and avoiding blank
     /// intermediate frames while new statements are still arriving.
-    pub fn push_patch(&mut self, chunk: &str, is_final: bool) -> Vec<Effect> {
+    pub fn push_patch(&mut self, chunk: &str, is_final: bool) -> Result<Vec<Effect>, String> {
         if self.patch_base.is_none() {
             self.patch_base = Some(self.source_buf.clone());
             self.patch_buf.clear();
@@ -114,7 +114,7 @@ impl Session {
             &self.patch_buf[..=last_nl]
         } else {
             self.streaming = true;
-            return vec![];
+            return Ok(vec![]);
         };
 
         let base = self.patch_base.as_deref().unwrap_or("");
@@ -128,27 +128,33 @@ impl Session {
         if !is_final {
             self.streaming = true;
             if base_has_tree(&self.runtime) && is_empty_streaming_root(&parsed) {
-                return vec![];
+                return Ok(vec![]);
             }
-            return self.runtime.set_program(parsed, true);
+            return Ok(self.runtime.set_program(parsed, true));
         }
 
+        let patch_incomplete =
+            !complete_patch.trim().is_empty() && parse::parse(complete_patch, &self.lib).incomplete;
         let base_saved = self.patch_base.take().unwrap_or_default();
         self.patch_buf.clear();
         self.streaming = false;
 
         let valid_root = parsed.root.is_some() || parsed.root_expr.is_some();
-        let mut effects = if valid_root || base_saved.trim().is_empty() {
-            self.source_buf = merged;
-            self.runtime.set_program(parsed, false)
-        } else {
-            // Final patch produced no renderable root; restore the pre-patch program cleanly.
+        if (!valid_root || parsed.incomplete || patch_incomplete) && !base_saved.trim().is_empty() {
+            // Final patch ended truncated or without a renderable root; restore pre-patch program.
             self.source_buf = base_saved;
             let restored = parse::parse(&self.source_buf, &self.lib);
-            self.runtime.set_program(restored, false)
-        };
+            let _ = self.runtime.set_program(restored, false);
+            let _ = self.runtime.stream_ended();
+            return Err(
+                "streaming patch ended incomplete or invalid; restored previous program".into(),
+            );
+        }
+
+        self.source_buf = merged;
+        let mut effects = self.runtime.set_program(parsed, false);
         effects.extend(self.runtime.stream_ended());
-        effects
+        Ok(effects)
     }
 
     pub fn cancel_patch(&mut self) -> Vec<Effect> {
