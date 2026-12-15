@@ -5,29 +5,37 @@ Last updated: 2026-12-15 (JST)
 ## Baseline & Environment
 - Host: MacBook Air M1 (arm64, 8GB RAM), macOS, Xcode Command Line Tools
 - Toolchain: CMake 4.5.1, Ninja 1.13.2, Rust/Cargo 1.100.1 (Homebrew)
+- Repository: `https://github.com/Rio-M666/openui-juce`
 - Upstream references:
   - OpenUI Spec: `thesysdev/openui` commit `c279b04f27a1cd5b22eb8092618f67561197b989` (OpenUI Lang 1.0 fixtures in `tests/fixtures/openui-1.0`)
   - Rust parser/runtime: `openui-lang = 0.1.1` (`wenod/openui-lang`, MIT + `@openuidev/lang-core` MIT)
   - JUCE: `8.0.6` (fetched via CMake FetchContent; not vendored)
 
-## Spike Verification (initial local spike)
-- Rust bridge unit test (`cargo test --locked -j 2`): PASS
-- C++ incremental rebuild (3 runs): 1.928s / 1.617s / 1.629s (avg 1.725s, target <10s); v2 rebuild: 2.65s
-- macOS real audio device run (`mac2.log`):
-  - `push_to_layout_ms`: 1.70ms (initial), 0.723ms (Tone insert)
-  - UI continuity: `drag=1 before=0.599 after=0.599 same=1`, `tone_changed=1`, `gain_revisited=1`
-  - Audio: `blocks=187->242->258->1426`, `xruns=0,0`, audible check OK (no dropouts/clicks)
-  - Decision: **GO with JUCE**
+## Completed Milestones
+- [x] **Real-hardware audio spike** (initial local spike): incremental build 1.62–1.93s, `push_to_layout_ms=0.723ms`, `xruns=0,0`, continuous audible output, same Slider pointer & value preserved → GO with JUCE.
+- [x] **Step 1–2: Rust C ABI bridge (`rust/openui_juce_bridge`) + `include/openui_juce/bridge_c.h`**
+  - `bridge_tests`: 13/13 PASS
+  - `conformance_bridge` (`spec/fixtures/1.0`): 57/59 PASS, 0 FAIL, 2 SKIP (`@Upper` hook unavailable in `openui-lang 0.1.1` Runtime), 12/12 interactions PASS
+  - `oc-review` (DeepSeek Flash) audited and minor findings fixed
+- [x] **Step 3: Headless C++17 core (`openui::juce_core`)**
+  - `Session`, `Snapshot`/`UiNode`, `Reconciler`, `StreamController`
+  - `openui_juce_core_tests`: 30/30 PASS (including 19 official OpenUI 1.0 fixtures + LLVM ASan/UBSan)
+- [x] **Step 4: Native JUCE renderer (`openui::juce`)**
+  - `RendererComponent`, `ComponentRegistry`, `Theme`, 18 built-in widgets, unknown-component fallback
+  - `oc-review` caught `[CRITICAL]` self-removing widget UAF and `[MAJOR]` `Effect::Type::Wake` gap — both fixed (async deferred deletion of retired adapters + `WakeScheduler`)
+  - `openui_juce_gui_tests`: 11/11 PASS
+- [x] **Step 5: Examples (`minimal`, `kitchen-sink`, `morph`)**
+  - `openui_minimal --self-test`: PASS (90-line minimal host)
+  - `openui_kitchen_sink --self-test`: 9/9 PASS (3 presets × Predefined/1-char/Random + Patch + Query)
+  - `openui_morph --self-test`: PASS (custom `Knob`/`WaveformScope`/`LevelMeter`, lock-free DSP + double-buffered SPSC ring, ASan/TSan/UBSan verified, `oc-review` 0 CRITICAL / 0 MAJOR)
+- [x] **Step 6: Clean-room Release build & verification**
+  - Fresh `git clone` with zero local cache hints (`cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 2`): PASS (3m42s)
+  - `ctest`: 2/2 PASS (41/41 cases)
+  - Release latency: `kitchen-sink` 0.83–1.43 ms total (reconcile 0.028–0.076 ms); `morph` 3.64 ms (Tone insert), 7.03 ms (Sub+Delay+Presets)
+- [x] **Step 7: Submission readiness**
+  - English `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `docs/demo-script-and-submission.md`
 
-## Current Progress
-- [x] Repository initialized at `~/openui-juce`
-- [x] Official OpenUI 1.0 conformance fixtures copied (`tests/fixtures/openui-1.0`)
-- [ ] Step 2: Rust C ABI bridge (`openui_juce_bridge`) + conformance test harness
-- [ ] Step 3: C++ core (`BridgeSession`, `Snapshot`, `Reconciler`, `StreamController`) + unit tests
-- [ ] Step 4: JUCE `RendererComponent`, `ComponentRegistry`, built-in widgets
-- [ ] Step 5: Examples (`minimal`, `kitchen-sink`, `morph`)
-- [ ] Step 6: Full test run, clean-room build, live verification
-- [ ] Step 7: English README, THIRD_PARTY_NOTICES, demo script, X post draft
-
-## Next Action
-Design and implement `rust/openui_juce_bridge` + C ABI header `include/openui_juce/bridge_c.h` via Commander Loop (`astra-code` -> `oc-review`).
+## Remaining Human Actions Before Submission
+1. Launch `./build/openui_kitchen_sink` and `./build/openui_morph` interactively on macOS (low speaker volume) to verify visuals and live audio feel firsthand.
+2. Record the ~60-second demo video following `docs/demo-script-and-submission.md` and upload to YouTube or Loom.
+3. Submit on `https://www.burnthechat.com/submissions/` (Renderer track, repo `https://github.com/Rio-M666/openui-juce`), then publish the X (`@openuidev`) or LinkedIn (`OpenUI`) post with the build link.
