@@ -127,6 +127,8 @@ private:
 
     juce::Viewport viewport_;
     ContentHost contentHost_;
+    struct WakeScheduler;
+    std::unique_ptr<WakeScheduler> wakeScheduler_;
     bool isApplying_ = false;
     juce::Component::SafePointer<RendererComponent> safeSelf_;
 };
