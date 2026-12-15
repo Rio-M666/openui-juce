@@ -82,6 +82,13 @@ public:
         window->setContentOwned(greeting, true);
         window->centreWithSize(window->getWidth(), window->getHeight());
         window->setVisible(true);
+       #if JUCE_MAC
+        if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr) {
+            juce::Process::setDockIconVisible(true);
+            juce::Process::makeForegroundProcess();
+            window->toFront(true);
+        }
+       #endif
         greeting->play();
     }
     void shutdown() override { window.reset(); }

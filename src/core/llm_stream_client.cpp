@@ -28,6 +28,8 @@ String requestBody(const LlmConfig& config, const String& prompt) {
     fields.setProperty("model", config.model);
     fields.setProperty("stream", true);
     fields.setProperty("temperature", config.temperature);
+    if (config.reasoningEffort.isNotEmpty())
+        fields.setProperty("reasoning_effort", config.reasoningEffort);
     fields.setProperty("messages", juce::Array<var>{message("system", config.systemPrompt),
                                                    message("user", prompt)});
     return JSON::toString(body, true);
@@ -57,6 +59,7 @@ LlmConfig LlmConfig::fromEnvironment() {
     load("OPENAI_BASE_URL", config.baseUrl);
     load("OPENAI_API_KEY", config.apiKey);
     load("OPENAI_MODEL", config.model);
+    load("OPENAI_REASONING_EFFORT", config.reasoningEffort);
     return config;
 }
 
@@ -158,6 +161,9 @@ SseContentExtractor::Result SseContentExtractor::feedBytes(const char* data, siz
         if (choices == nullptr || choices->isEmpty())
             continue; // e.g. usage-only events
         const auto& first = choices->getReference(0);
+        const auto& reasoning = first["delta"]["reasoning_content"];
+        if (reasoning.isString())
+            result.reasoningDelta += reasoning.toString();
         const auto& content = first["delta"]["content"];
         const auto& text = content.isString() ? content : first["text"];
         if (text.isString())
@@ -288,6 +294,8 @@ private:
             if (threadShouldExit())
                 break;
             const auto result = size ? extractor.feedBytes(buffer, size) : extractor.finish();
+            if (result.reasoningDelta.isNotEmpty() && callbacks_.onReasoning && !threadShouldExit())
+                callbacks_.onReasoning(result.reasoningDelta);
             if (result.contentDelta.isNotEmpty() && callbacks_.onChunk && !threadShouldExit())
                 callbacks_.onChunk(result.contentDelta);
             if (result.done || result.error.isNotEmpty())

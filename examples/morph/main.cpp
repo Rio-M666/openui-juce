@@ -536,6 +536,8 @@ struct Morph final : juce::Component, private juce::Timer {
     openui::RenderMetrics lastPush;
     String hostMessage;
     bool liveLlmMode = false;
+    bool llmGotContent = false;
+    int llmThinkingChunks = 0;
     size_t stage = 0;
     double due = 0;
 
@@ -616,7 +618,7 @@ struct Morph final : juce::Component, private juce::Timer {
         renderer.theme().cardPadding = 12;
         renderer.theme().defaultGap = 8;
         renderer.onRenderComplete = [this](const auto&, const openui::Snapshot& frame) {
-            if (!frame.ok || !frame.problems.empty()) {
+            if (!frame.ok || (!frame.streaming && !frame.problems.empty())) {
                 hostMessage = frame.ok ? frame.problems.front().message : frame.error;
                 repaint(code);
                 return;
@@ -624,7 +626,7 @@ struct Morph final : juce::Component, private juce::Timer {
             if (!frame.root)
                 return;
             audio.synth.warmth.store(bool(frame.state["$warmth"]));
-            if (stage == 1) {
+            if (!liveLlmMode && stage == 1) {
                 // Replay 直後はまだ非表示のパラメータも初期値へ戻す。
                 audio.synth.tone.store(float(frame.state["$tone"]));
                 audio.synth.subMix.store(float(frame.state["$sub"]));
@@ -659,13 +661,16 @@ struct Morph final : juce::Component, private juce::Timer {
         due = 0;
         automatic.setButtonText("Auto Stream");
         liveLlmMode = true;
-        hostMessage = "Streaming from " + config.model + " (audio keeps running)...";
+        llmGotContent = false;
+        llmThinkingChunks = 0;
+        hostMessage = "Connecting to " + config.model + " (audio keeps running)...";
         source.clear();
-        // Reset UI only; AudioOutput stays untouched so the audio stream never stops.
-        renderer.reset();
+        // Keep current rack & waveform live while the model thinks; reset UI only
+        // when the first OpenUI Lang content chunk arrives. Audio never stops.
         config.systemPrompt = openui::buildOpenUiSystemPrompt(
             librarySpec(),
-            "You are controlling a live JUCE audio synthesizer. Always keep WaveformScope and LevelMeter in a Row, "
+            "You are controlling a live JUCE audio synthesizer. Use ONLY the exact component signatures listed above "
+            "(never pass CSS/Tailwind class strings or extra arguments). Always keep WaveformScope and LevelMeter in a Row, "
             "and use Knob with names \"gain\", \"tone\", \"sub\", \"delay\" bound to $gain, $tone, $sub, $delay (0..1), "
             "plus Toggle(\"warmth\", \"Analog Warmth\", $warmth) and preset Button actions using @Set(...). "
             "Choose sensible initial values matching the user's request.");
@@ -675,6 +680,12 @@ struct Morph final : juce::Component, private juce::Timer {
             [safe](const String& chunk) {
                 juce::MessageManager::callAsync([safe, chunk] {
                     if (safe == nullptr) return;
+                    if (!safe->llmGotContent) {
+                        safe->llmGotContent = true;
+                        safe->initialGain = nullptr;
+                        safe->renderer.reset();
+                        safe->hostMessage = "Streaming OpenUI Lang live (audio never stops)...";
+                    }
                     safe->renderer.pushChunk(chunk, false);
                     safe->lastPush = safe->renderer.lastMetrics();
                     if (safe->initialGain == nullptr)
@@ -689,10 +700,14 @@ struct Morph final : juce::Component, private juce::Timer {
             [safe] {
                 juce::MessageManager::callAsync([safe] {
                     if (safe == nullptr) return;
-                    safe->renderer.pushChunk({}, true);
-                    safe->lastPush = safe->renderer.lastMetrics();
+                    if (safe->llmGotContent) {
+                        safe->renderer.pushChunk({}, true);
+                        safe->lastPush = safe->renderer.lastMetrics();
+                        safe->hostMessage = "Live LLM UI ready. Audio never stopped.";
+                    } else {
+                        safe->hostMessage = "LLM finished without OpenUI content.";
+                    }
                     safe->generate.setButtonText("Generate (LLM)");
-                    safe->hostMessage = "Live LLM UI ready. Audio never stopped.";
                     safe->repaint();
                 });
             },
@@ -702,6 +717,17 @@ struct Morph final : juce::Component, private juce::Timer {
                     safe->generate.setButtonText("Generate (LLM)");
                     safe->hostMessage = "LLM error: " + err;
                     safe->repaint();
+                });
+            },
+            [safe](const String&) {
+                juce::MessageManager::callAsync([safe] {
+                    if (safe == nullptr || safe->llmGotContent) return;
+                    ++safe->llmThinkingChunks;
+                    if (safe->llmThinkingChunks == 1 || safe->llmThinkingChunks % 15 == 0) {
+                        safe->hostMessage = "Thinking... (" + String(safe->llmThinkingChunks)
+                                          + " reasoning chunks, audio keeps running)";
+                        safe->repaint(safe->code);
+                    }
                 });
             }
         });
@@ -812,8 +838,11 @@ struct Morph final : juce::Component, private juce::Timer {
             text(g, title.withTrimmedLeft(12), "Device unavailable", colour, 14);
 
         auto line = code.reduced(16, 0).removeFromTop(42);
-        text(g, line.removeFromRight(116),
-             liveLlmMode ? (llm.isStreaming() ? "LIVE STREAM" : "LIVE LLM")
+        text(g, line.removeFromRight(140),
+             liveLlmMode ? (llm.isStreaming()
+                                ? (llmGotContent ? "LIVE STREAM"
+                                                 : (llmThinkingChunks > 0 ? "THINKING..." : "CONNECTING..."))
+                                : "LIVE LLM")
                          : "CHUNK " + String(int(stage)) + " / 3",
              theme.accent, 13, juce::Justification::centredRight, true);
         text(g, line, "OpenUI Lang", theme.textPrimary, 17);
@@ -1019,6 +1048,11 @@ class MorphApp final : public juce::JUCEApplication {
             setResizeLimits(960, 640, 3000, 2000);
             centreWithSize(juce::jlimit(960, 1220, area.getWidth()), juce::jlimit(640, 820, area.getHeight()));
             setVisible(true);
+           #if JUCE_MAC
+            juce::Process::setDockIconVisible(true);
+            juce::Process::makeForegroundProcess();
+            toFront(true);
+           #endif
         }
         void closeButtonPressed() override { juce::JUCEApplication::quit(); }
     };

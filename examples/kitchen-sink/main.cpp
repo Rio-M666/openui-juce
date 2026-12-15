@@ -123,6 +123,8 @@ struct Playground final : juce::Component, private juce::Timer {
     juce::TextEditor promptInput, source, log;
     Bounds llmBar, codeArea, metricsArea, logArea, previewArea;
     bool liveLlmMode = false;
+    bool llmGotContent = false;
+    int llmThinkingChunks = 0;
     int fetches = 0;
     bool patched = false;
 
@@ -283,17 +285,24 @@ struct Playground final : juce::Component, private juce::Timer {
         log.clear();
         patched = false;
         liveLlmMode = true;
-        renderer.reset();
+        llmGotContent = false;
+        llmThinkingChunks = 0;
         config.systemPrompt = openui::buildOpenUiSystemPrompt(
             openui::defaultLibrarySpecJson(),
-            "Return an interactive OpenUI Lang app using Stack, Card, Form, Header, Row, Metric, Badge, TextInput, Select, Toggle, Slider, Table, and Button.");
-        append(log, "Live LLM request -> " + config.model + " (" + config.baseUrl + ")\n");
+            "Return an interactive OpenUI Lang app using ONLY the exact component signatures listed above "
+            "(no CSS/Tailwind classes or extra positional arguments). Use Stack, Card, Form, Header, Row, Metric, "
+            "Badge, TextInput, Select, Toggle, Slider, Table, and Button.");
+        append(log, "Live LLM request -> " + config.model + " (" + config.baseUrl + ")\nWaiting for first tokens...\n");
         generate.setButtonText("Stop LLM");
         juce::Component::SafePointer<Playground> safe(this);
         const bool started = llm.start(config, userPrompt, {
             [safe](const String& chunk) {
                 juce::MessageManager::callAsync([safe, chunk] {
                     if (safe == nullptr) return;
+                    if (!safe->llmGotContent) {
+                        safe->llmGotContent = true;
+                        safe->renderer.reset();
+                    }
                     append(safe->source, chunk);
                     safe->renderer.pushChunk(chunk, false);
                     safe->repaint();
@@ -302,9 +311,13 @@ struct Playground final : juce::Component, private juce::Timer {
             [safe] {
                 juce::MessageManager::callAsync([safe] {
                     if (safe == nullptr) return;
-                    safe->renderer.pushChunk({}, true);
+                    if (!safe->llmGotContent)
+                        append(safe->log, "Live LLM finished with no OpenUI content.\n\n");
+                    else {
+                        safe->renderer.pushChunk({}, true);
+                        append(safe->log, "Live LLM stream complete.\n\n");
+                    }
                     safe->generate.setButtonText("Generate (LLM)");
-                    append(safe->log, "Live LLM stream complete.\n\n");
                     safe->repaint();
                 });
             },
@@ -314,6 +327,14 @@ struct Playground final : juce::Component, private juce::Timer {
                     safe->generate.setButtonText("Generate (LLM)");
                     append(safe->log, "Live LLM error: " + err + "\n\n");
                     safe->repaint();
+                });
+            },
+            [safe](const String&) {
+                juce::MessageManager::callAsync([safe] {
+                    if (safe == nullptr || safe->llmGotContent) return;
+                    ++safe->llmThinkingChunks;
+                    if (safe->llmThinkingChunks == 1 || safe->llmThinkingChunks % 20 == 0)
+                        safe->repaint(safe->codeArea);
                 });
             }
         });
@@ -437,7 +458,12 @@ struct Playground final : juce::Component, private juce::Timer {
             g.drawText(detail, header, juce::Justification::centredRight);
         };
         panel(codeArea, "OpenUI Lang",
-              liveLlmMode ? (llm.isStreaming() ? "Live LLM streaming" : "Live LLM")
+              liveLlmMode ? (llm.isStreaming()
+                                 ? (llmGotContent ? "Live LLM streaming"
+                                                  : (llmThinkingChunks > 0
+                                                         ? "Thinking... (" + String(llmThinkingChunks) + ")"
+                                                         : "Connecting..."))
+                                 : "Live LLM")
                           : "chunk " + String(stream.currentIndex()) + " / " + String(stream.totalChunks()));
         g.fillRect(codeArea.getX() + 1, codeArea.getY() + 34,
                    juce::roundToInt((codeArea.getWidth() - 2) * stream.progress()), 2);
@@ -695,6 +721,13 @@ class KitchenSinkApp final : public juce::JUCEApplication {
                 centreWithSize(juce::jlimit(940, 1240, area.getWidth()), juce::jlimit(640, 820, area.getHeight()));
             }
             setVisible(true);
+           #if JUCE_MAC
+            if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr) {
+                juce::Process::setDockIconVisible(true);
+                juce::Process::makeForegroundProcess();
+                toFront(true);
+            }
+           #endif
             app->setPlaying(true);
         }
         void closeButtonPressed() override { juce::JUCEApplication::quit(); }

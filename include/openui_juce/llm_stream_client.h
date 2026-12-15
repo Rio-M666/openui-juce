@@ -14,6 +14,7 @@ struct LlmConfig {
     juce::String apiKey;
     juce::String model = "gpt-4o-mini";
     juce::String systemPrompt;
+    juce::String reasoningEffort;
     double temperature = 0.2;
     int timeoutMs = 60000;
 
@@ -31,6 +32,7 @@ class SseContentExtractor {
 public:
     struct Result {
         juce::String contentDelta;
+        juce::String reasoningDelta;
         bool done = false;
         juce::String error;
     };
@@ -70,6 +72,7 @@ public:
         std::function<void(const juce::String& chunk)> onChunk;
         std::function<void()> onComplete;
         std::function<void(const juce::String& errorMessage)> onError;
+        std::function<void(const juce::String& reasoningChunk)> onReasoning;
     };
 
     LlmStreamClient();
