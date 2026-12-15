@@ -1,0 +1,13 @@
+[package]
+name = "openui_juce_bridge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "C ABI bridge exposing openui-lang streaming parser and runtime to openui-juce."
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+openui-lang = "=0.1.1"
+serde_json = "1"

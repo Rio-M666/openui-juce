@@ -1,0 +1,12 @@
+build/
+out/
+target/
+rust/openui_juce_bridge/target/
+.DS_Store
+*.log
+.env
+.env.*
+*.swp
+.vscode/
+.idea/
+CMakeUserPresets.json
