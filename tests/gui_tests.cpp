@@ -476,6 +476,34 @@ void malformed(Page& page) {
     }
 }
 
+void streamingPatchGui(Page& page) {
+    auto& r = page.renderer;
+    success(r.pushChunk(R"($gain = 0.25
+root = Stack([g])
+g = Slider("gain", "Gain", $gain, 0, 1, 0.01)
+)", true));
+    auto* sliderBefore = &page.control<juce::Slider>("g");
+    const auto tokenBefore = page.token("g");
+    sliderBefore->setValue(0.75, juce::sendNotificationSync);
+    CHECK(std::abs(double(r.lastSnapshot().state["$gain"]) - 0.75) < 1e-6);
+
+    // Stream an incremental patch that declares a different $gain default and adds a second slider.
+    success(r.pushPatchChunk("$gain = 0.10\n$tone = 0.60\n", false));
+    CHECK(&page.control<juce::Slider>("g") == sliderBefore && page.token("g") == tokenBefore);
+    success(r.pushPatchChunk("t = Slider(\"tone\", \"Tone\", $tone, 0, 1, 0.01)\nroot = Stack([g, t])\n", true));
+    CHECK(&page.control<juce::Slider>("g") == sliderBefore && page.token("g") == tokenBefore);
+    CHECK(std::abs(sliderBefore->getValue() - 0.75) < 1e-6);
+    CHECK(std::abs(page.control<juce::Slider>("t").getValue() - 0.60) < 1e-6);
+    CHECK(r.currentSource().contains("t = Slider"));
+
+    // Start another patch stream and cancel mid-flight; existing widgets and user state survive intact.
+    success(r.pushPatchChunk("c = Text(\"Temp\")\nroot = Stack([g, t, c])\n", false));
+    CHECK(r.findAdapterById("stmt:c") != nullptr);
+    success(r.cancelPatchStream());
+    CHECK(r.findAdapterById("stmt:c") == nullptr);
+    CHECK(&page.control<juce::Slider>("g") == sliderBefore && std::abs(sliderBefore->getValue() - 0.75) < 1e-6);
+}
+
 using Step = void (*)(Page&);
 struct Test {
     const char* name;
@@ -498,7 +526,8 @@ struct Runner {
         {"reentrant tool effects", {toolEffects}},
         {"host teardown during callbacks", {hostTeardown}},
         {"unbound form fields and theme", {unboundFields}},
-        {"invalid props and recovery", {malformed}}
+        {"invalid props and recovery", {malformed}},
+        {"state-preserving streaming patch", {streamingPatchGui}}
     };
     size_t test = 0, step = 0;
     std::unique_ptr<Page> page;

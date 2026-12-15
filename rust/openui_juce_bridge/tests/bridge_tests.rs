@@ -41,10 +41,13 @@ fn null_handles_and_repeated_releases() {
     openui_string_free(null_mut());
     assert!(openui_session_reset(h).is_null());
     assert!(openui_session_snapshot(h).is_null());
+    assert!(openui_session_source(h).is_null());
+    assert!(openui_session_cancel_patch(h).is_null());
     assert!(openui_session_tick(h, 0).is_null());
     assert!(openui_session_refresh(h).is_null());
     unsafe {
         assert!(openui_session_push(h, null(), 1, false).is_null());
+        assert!(openui_session_push_patch(h, null(), 1, false).is_null());
         assert!(openui_session_apply_patch(h, null(), 0).is_null());
         assert!(openui_session_write_state(h, null(), 0, null(), 0).is_null());
         assert!(openui_session_set_field(h, null(), 0, null(), 0, null(), 0, null(), 0).is_null());
@@ -465,4 +468,52 @@ fn rules_report_only_the_first_failure_and_handle_bad_json() {
     let first = valid(r#""x""#, r#"{"minLength":2,"email":true}"#);
     assert_eq!(first, valid(r#""x""#, r#"{"minLength":2}"#));
     assert_ne!(first, valid(r#""x""#, r#"{"email":true,"minLength":2}"#));
+}
+
+#[test]
+fn streaming_patch_preserves_state_and_cancels_cleanly() {
+    let c = Client::new();
+    let base = "root = Stack([a])\n$gain = 0.25\na = Text($gain)\n";
+    let init = c.push(base, true);
+    assert_eq!(init["ok"], true);
+    assert_eq!(c.write("gain", "0.75")["state"]["$gain"], 0.75);
+
+    let push_patch = |chunk: &str, is_final: bool| {
+        read(unsafe {
+            openui_session_push_patch(c.0, chunk.as_ptr().cast(), chunk.len(), is_final)
+        })
+    };
+
+    // Partial line without newline keeps existing root untouched.
+    let s1 = push_patch("$tone = 0.8", false);
+    assert_eq!(s1["ok"], true);
+    assert_eq!(s1["streaming"], true);
+    assert_eq!(children(&s1).as_array().unwrap().len(), 1);
+    assert_eq!(s1["state"]["$gain"], 0.75);
+
+    // Complete lines merge incrementally while preserving user-edited $gain.
+    let s2 = push_patch("\nb = Text($tone)\nroot = Stack([a, b])\n", false);
+    assert_eq!(s2["ok"], true);
+    assert_eq!(children(&s2).as_array().unwrap().len(), 2);
+    assert_eq!(s2["state"]["$gain"], 0.75);
+    assert_eq!(s2["state"]["$tone"], 0.8);
+
+    // Cancel rolls back structure to base while keeping user state intact.
+    let cancelled = read(openui_session_cancel_patch(c.0));
+    assert_eq!(cancelled["ok"], true);
+    assert_eq!(cancelled["streaming"], false);
+    assert_eq!(children(&cancelled).as_array().unwrap().len(), 1);
+    assert_eq!(cancelled["state"]["$gain"], 0.75);
+
+    // Finalized streaming patch commits source and preserves user-edited $gain even if patch declares $gain default.
+    let _ = push_patch("$gain = 0.1\n$sub = 0.5\n", false);
+    let fin = push_patch("b = Text($sub)\nroot = Stack([a, b])\n", true);
+    assert_eq!(fin["ok"], true);
+    assert_eq!(fin["streaming"], false);
+    assert_eq!(children(&fin).as_array().unwrap().len(), 2);
+    assert_eq!(fin["state"]["$gain"], 0.75);
+    assert_eq!(fin["state"]["$sub"], 0.5);
+
+    let committed = take(openui_session_source(c.0));
+    assert!(committed.contains("b = Text($sub)"), "{committed}");
 }

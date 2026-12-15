@@ -59,6 +59,18 @@ public:
     /** Apply an incremental edit patch (OpenUI spec section 7). */
     Snapshot applyPatch(const juce::String& patch);
 
+    /**
+     * Stream an incremental edit patch chunk-by-chunk onto the live UI without
+     * resetting existing native components or user edits (ideal for Live LLM morphing).
+     */
+    Snapshot pushPatchChunk(const juce::String& chunk, bool isFinal = false);
+
+    /** Abort an in-flight streaming patch and restore the pre-patch program cleanly. */
+    Snapshot cancelPatchStream();
+
+    /** Current committed OpenUI Lang source (useful as context for follow-up LLM prompts). */
+    juce::String currentSource() const;
+
     /** Reset session and clear all rendered components. */
     Snapshot reset();
 

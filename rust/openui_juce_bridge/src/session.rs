@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use openui_lang::ordered::OJ;
 use openui_lang::runtime::{Effect, Runtime, ToolError};
-use openui_lang::{merge, parse, Eval, Host, Library, Map, Node, Plan, Stream, Value};
+use openui_lang::{merge, parse, Eval, Host, Library, Map, Node, Parsed, Plan, Stream, Value};
 use serde_json::Value as Json;
 
 pub(crate) struct Session {
@@ -13,6 +13,8 @@ pub(crate) struct Session {
     pub plans: HashMap<u64, Plan>,
     lib: Arc<Library>,
     stream: Stream,
+    patch_base: Option<String>,
+    patch_buf: String,
     // Runtime's Page host is private. Keep only the mutation information
     // needed to evaluate deferred @Set arguments in the public summary.
     mutations: HashMap<String, Mutation>,
@@ -57,6 +59,8 @@ impl Session {
             runtime: Runtime::new(lib.clone()),
             lib,
             stream: Stream::new(),
+            patch_base: None,
+            patch_buf: String::new(),
             source_buf: String::new(),
             streaming: false,
             plans: HashMap::new(),
@@ -69,6 +73,8 @@ impl Session {
     }
 
     pub fn push(&mut self, chunk: &str, is_final: bool) -> Vec<Effect> {
+        self.patch_base = None;
+        self.patch_buf.clear();
         if !self.streaming {
             self.stream = Stream::new();
             self.source_buf.clear();
@@ -84,10 +90,80 @@ impl Session {
     }
 
     pub fn patch(&mut self, patch: &str) -> Vec<Effect> {
+        self.patch_base = None;
+        self.patch_buf.clear();
         self.source_buf = merge::merge(&self.source_buf, patch);
         self.streaming = false;
         let parsed = parse::parse(&self.source_buf, &self.lib);
         self.runtime.set_program(parsed, false)
+    }
+
+    /// Incrementally stream an OpenUI edit patch onto the current program while
+    /// preserving live runtime state, existing statement IDs, and avoiding blank
+    /// intermediate frames while new statements are still arriving.
+    pub fn push_patch(&mut self, chunk: &str, is_final: bool) -> Vec<Effect> {
+        if self.patch_base.is_none() {
+            self.patch_base = Some(self.source_buf.clone());
+            self.patch_buf.clear();
+        }
+        self.patch_buf.push_str(chunk);
+
+        let complete_patch = if is_final {
+            self.patch_buf.as_str()
+        } else if let Some(last_nl) = self.patch_buf.rfind('\n') {
+            &self.patch_buf[..=last_nl]
+        } else {
+            self.streaming = true;
+            return vec![];
+        };
+
+        let base = self.patch_base.as_deref().unwrap_or("");
+        let merged = if complete_patch.trim().is_empty() {
+            base.to_string()
+        } else {
+            merge::merge(base, complete_patch)
+        };
+        let parsed = parse::parse(&merged, &self.lib);
+
+        if !is_final {
+            self.streaming = true;
+            if base_has_tree(&self.runtime) && is_empty_streaming_root(&parsed) {
+                return vec![];
+            }
+            return self.runtime.set_program(parsed, true);
+        }
+
+        let base_saved = self.patch_base.take().unwrap_or_default();
+        self.patch_buf.clear();
+        self.streaming = false;
+
+        let valid_root = parsed.root.is_some() || parsed.root_expr.is_some();
+        let mut effects = if valid_root || base_saved.trim().is_empty() {
+            self.source_buf = merged;
+            self.runtime.set_program(parsed, false)
+        } else {
+            // Final patch produced no renderable root; restore the pre-patch program cleanly.
+            self.source_buf = base_saved;
+            let restored = parse::parse(&self.source_buf, &self.lib);
+            self.runtime.set_program(restored, false)
+        };
+        effects.extend(self.runtime.stream_ended());
+        effects
+    }
+
+    pub fn cancel_patch(&mut self) -> Vec<Effect> {
+        self.streaming = false;
+        self.patch_buf.clear();
+        if let Some(base) = self.patch_base.take() {
+            self.source_buf = base;
+            let parsed = parse::parse(&self.source_buf, &self.lib);
+            return self.runtime.set_program(parsed, false);
+        }
+        vec![]
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source_buf
     }
 
     pub fn track_mutations(&mut self, effects: &[Effect]) {
@@ -155,6 +231,25 @@ impl Session {
         }
         Ok(effects)
     }
+}
+
+fn base_has_tree(runtime: &Runtime) -> bool {
+    runtime.parsed().root.is_some() || runtime.parsed().root_expr.is_some()
+}
+
+fn is_empty_streaming_root(parsed: &Parsed) -> bool {
+    if parsed.root.is_none() && parsed.root_expr.is_none() {
+        return true;
+    }
+    if parsed.unresolved.is_empty() {
+        return false;
+    }
+    if let Some(el) = &parsed.root {
+        if let Some(Value::List(children)) = el.props.get("children") {
+            return children.is_empty();
+        }
+    }
+    false
 }
 
 fn tool_error(payload: &str) -> ToolError {

@@ -143,6 +143,24 @@ Snapshot RendererComponent::applyPatch(const String& patch) {
     return applySnapshot(session_->applyPatch(patch));
 }
 
+Snapshot RendererComponent::pushPatchChunk(const String& chunk, bool isFinal) {
+    if (!onMessageThread() || !isReady())
+        return unavailable(*this);
+    return applySnapshot(session_->pushPatch(chunk, isFinal));
+}
+
+Snapshot RendererComponent::cancelPatchStream() {
+    if (!onMessageThread() || !isReady())
+        return unavailable(*this);
+    return applySnapshot(session_->cancelPatch());
+}
+
+String RendererComponent::currentSource() const {
+    if (!onMessageThread() || !isReady())
+        return {};
+    return session_->currentSource();
+}
+
 Snapshot RendererComponent::reset() {
     if (!onMessageThread() || !isReady())
         return unavailable(*this);

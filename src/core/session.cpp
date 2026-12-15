@@ -64,6 +64,20 @@ Snapshot Session::applyPatch(const juce::String& patch) {
     return consumeJsonOutput(openui_session_apply_patch(handle_, patch.toRawUTF8(), patch.getNumBytesAsUTF8()));
 }
 
+Snapshot Session::pushPatch(const juce::String& chunk, bool isFinal) {
+    return consumeJsonOutput(openui_session_push_patch(handle_, chunk.toRawUTF8(),
+                                                       chunk.getNumBytesAsUTF8(), isFinal));
+}
+
+Snapshot Session::cancelPatch() {
+    return consumeJsonOutput(openui_session_cancel_patch(handle_));
+}
+
+juce::String Session::currentSource() const {
+    const BridgeString raw(openui_session_source(handle_), openui_string_free);
+    return raw ? juce::String::fromUTF8(raw.get()) : juce::String{};
+}
+
 Snapshot Session::writeState(const juce::String& name, const juce::var& value) {
     const auto json = juce::JSON::toString(value, true);
     return consumeJsonOutput(openui_session_write_state(handle_, name.toRawUTF8(), name.getNumBytesAsUTF8(),

@@ -64,6 +64,29 @@ char* openui_session_apply_patch(OpenUiSession* session,
                                  size_t patch_len);
 
 /**
+ * Stream an OpenUI incremental edit patch chunk-by-chunk onto the current program
+ * while preserving live runtime state and existing statement IDs. Complete lines
+ * are merged incrementally; `is_final = true` commits the merged source (or
+ * restores the pre-patch program if the final patch produced no valid root).
+ */
+char* openui_session_push_patch(OpenUiSession* session,
+                                const char* chunk,
+                                size_t chunk_len,
+                                bool is_final);
+
+/**
+ * Abort an in-flight streaming patch and restore the pre-patch program without
+ * clearing user state in the runtime store. Returns a Snapshot JSON string.
+ */
+char* openui_session_cancel_patch(OpenUiSession* session);
+
+/**
+ * Return the session's current committed OpenUI Lang source (UTF-8, freed with
+ * `openui_string_free()`), or NULL if `session` is invalid.
+ */
+char* openui_session_source(OpenUiSession* session);
+
+/**
  * Write a `$name` reactive state variable from a JSON-encoded value.
  * Marks the variable as user-modified (non-pristine) so later stream chunks do not overwrite it.
  * `name` may include or omit the leading `$` (normalized to `$name`).

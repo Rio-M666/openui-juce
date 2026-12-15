@@ -1,5 +1,6 @@
 #include <openui_juce/llm_stream_client.h>
 
+#include <algorithm>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -142,6 +143,7 @@ SseContentExtractor::Result SseContentExtractor::feedBytes(const char* data, siz
         if (payload.isEmpty())
             continue;
         if (payload == "[DONE]") {
+            sawTerminalSignal_ = true;
             const auto tail = finish();
             result.contentDelta += tail.contentDelta;
             result.done = true;
@@ -153,6 +155,7 @@ SseContentExtractor::Result SseContentExtractor::feedBytes(const char* data, siz
             result.error = "Invalid JSON in SSE response";
             break;
         }
+        sawAnyEvent_ = true;
         if (auto message = errorMessage(json); message.isNotEmpty()) {
             result.error = message;
             break;
@@ -161,6 +164,9 @@ SseContentExtractor::Result SseContentExtractor::feedBytes(const char* data, siz
         if (choices == nullptr || choices->isEmpty())
             continue; // e.g. usage-only events
         const auto& first = choices->getReference(0);
+        const auto& finishReason = first["finish_reason"];
+        if (finishReason.isString() && finishReason.toString().isNotEmpty())
+            sawTerminalSignal_ = true;
         const auto& reasoning = first["delta"]["reasoning_content"];
         if (reasoning.isString())
             result.reasoningDelta += reasoning.toString();
@@ -218,9 +224,18 @@ Use only the following component signatures, in argument order. A ? marks an opt
 
 class LlmStreamClient::WorkerThread final : public juce::Thread {
 public:
-    WorkerThread(LlmConfig config, String prompt, Callbacks callbacks, std::atomic<bool>& streaming)
+    WorkerThread(LlmConfig config, String prompt, Callbacks callbacks,
+                 uint64_t generation,
+                 std::shared_ptr<std::atomic<uint64_t>> activeGeneration,
+                 std::shared_ptr<std::atomic<bool>> streaming)
         : Thread("OpenUI LLM"), config_(std::move(config)), prompt_(std::move(prompt)),
-          callbacks_(std::move(callbacks)), streaming_(streaming) {}
+          callbacks_(std::move(callbacks)), generation_(generation),
+          activeGeneration_(std::move(activeGeneration)), streaming_(std::move(streaming)) {}
+
+    bool isStale() const noexcept {
+        return threadShouldExit()
+            || activeGeneration_->load(std::memory_order_acquire) != generation_;
+    }
 
     void interrupt() {
         signalThreadShouldExit();
@@ -231,8 +246,9 @@ public:
 
     void run() override {
         auto error = request();
-        streaming_.store(false, std::memory_order_release);
-        if (threadShouldExit())
+        if (activeGeneration_->load(std::memory_order_acquire) == generation_)
+            streaming_->store(false, std::memory_order_release);
+        if (isStale())
             return;
         if (error.isNotEmpty()) {
             if (callbacks_.onError)
@@ -259,14 +275,14 @@ private:
             .withConnectionTimeoutMs(config_.timeoutMs)
             .withStatusCode(&status)
             .withHttpRequestCmd("POST")
-            .withProgressCallback([this](int, int) { return !threadShouldExit(); });
+            .withProgressCallback([this](int, int) { return !isStale(); });
         const auto url = juce::URL(endpoint).withPOSTData(requestBody(config_, prompt_));
-        if (threadShouldExit())
+        if (isStale())
             return {};
         auto stream = url.createInputStream(options);
         {
             const std::lock_guard<std::mutex> lock(streamMutex_);
-            if (threadShouldExit())
+            if (isStale())
                 return {};
             activeStream_ = dynamic_cast<juce::WebInputStream*>(stream.get());
         }
@@ -282,24 +298,34 @@ private:
     String receive(juce::InputStream& stream) {
         SseContentExtractor extractor;
         char buffer[512];
-        while (!threadShouldExit()) {
+        size_t totalBytes = 0;
+        const size_t maxBytes = config_.maxResponseBytes > 0 ? config_.maxResponseBytes : (512 * 1024);
+        while (!isStale()) {
             // JUCE on macOS waits for the requested byte count. Never wait for
             // bytes from the NEXT event before publishing the current one.
             size_t size = 0;
-            while (size < sizeof(buffer) && !threadShouldExit() && stream.read(buffer + size, 1) > 0) {
+            while (size < sizeof(buffer) && !isStale() && stream.read(buffer + size, 1) > 0) {
                 const char c = buffer[size++];
                 if (c == '\n' || c == '\r')
                     break;
             }
-            if (threadShouldExit())
+            if (isStale())
                 break;
+            totalBytes += size;
+            if (totalBytes > maxBytes)
+                return "LLM response exceeded maximum allowed size (" + String(maxBytes) + " bytes)";
             const auto result = size ? extractor.feedBytes(buffer, size) : extractor.finish();
-            if (result.reasoningDelta.isNotEmpty() && callbacks_.onReasoning && !threadShouldExit())
+            if (result.reasoningDelta.isNotEmpty() && callbacks_.onReasoning && !isStale())
                 callbacks_.onReasoning(result.reasoningDelta);
-            if (result.contentDelta.isNotEmpty() && callbacks_.onChunk && !threadShouldExit())
+            if (result.contentDelta.isNotEmpty() && callbacks_.onChunk && !isStale())
                 callbacks_.onChunk(result.contentDelta);
-            if (result.done || result.error.isNotEmpty())
+            if (result.error.isNotEmpty())
                 return result.error;
+            if (result.done) {
+                if (!extractor.sawTerminalSignal())
+                    return "LLM stream disconnected before completion";
+                return {};
+            }
         }
         return {};
     }
@@ -307,36 +333,70 @@ private:
     const LlmConfig config_;
     const String prompt_;
     const Callbacks callbacks_;
-    std::atomic<bool>& streaming_;
+    const uint64_t generation_;
+    std::shared_ptr<std::atomic<uint64_t>> activeGeneration_;
+    std::shared_ptr<std::atomic<bool>> streaming_;
     std::mutex streamMutex_;
     juce::WebInputStream* activeStream_ = nullptr;
 };
 
-LlmStreamClient::LlmStreamClient() = default;
-LlmStreamClient::~LlmStreamClient() { cancel(); }
+LlmStreamClient::LlmStreamClient()
+    : activeGeneration_(std::make_shared<std::atomic<uint64_t>>(0)),
+      streaming_(std::make_shared<std::atomic<bool>>(false)) {}
+
+LlmStreamClient::~LlmStreamClient() {
+    cancel();
+    if (worker_ && juce::Thread::getCurrentThread() != worker_.get()) {
+        worker_->waitForThreadToExit(-1);
+        worker_.reset();
+    }
+    for (auto& retired : retiredWorkers_) {
+        if (retired && juce::Thread::getCurrentThread() != retired.get()) {
+            retired->interrupt();
+            retired->waitForThreadToExit(-1);
+        }
+    }
+    retiredWorkers_.clear();
+}
+
+void LlmStreamClient::pruneRetiredWorkers() {
+    retiredWorkers_.erase(
+        std::remove_if(retiredWorkers_.begin(), retiredWorkers_.end(),
+                       [](const std::unique_ptr<WorkerThread>& w) {
+                           return !w || !w->isThreadRunning();
+                       }),
+        retiredWorkers_.end());
+}
 
 bool LlmStreamClient::start(const LlmConfig& config, const String& userPrompt, Callbacks callbacks) {
     cancel();
+    pruneRetiredWorkers();
     if (worker_) // Cannot join and replace a worker from its own callback.
         return false;
-    worker_ = std::make_unique<WorkerThread>(config, userPrompt, std::move(callbacks), streaming_);
-    streaming_.store(true, std::memory_order_release);
+    const uint64_t gen = activeGeneration_->fetch_add(1, std::memory_order_acq_rel) + 1;
+    worker_ = std::make_unique<WorkerThread>(config, userPrompt, std::move(callbacks),
+                                             gen, activeGeneration_, streaming_);
+    streaming_->store(true, std::memory_order_release);
     if (worker_->startThread())
         return true;
-    streaming_.store(false, std::memory_order_release);
+    streaming_->store(false, std::memory_order_release);
     worker_.reset();
     return false;
 }
 
 void LlmStreamClient::cancel() {
+    activeGeneration_->fetch_add(1, std::memory_order_acq_rel);
+    streaming_->store(false, std::memory_order_release);
+    pruneRetiredWorkers();
     if (!worker_)
         return;
     worker_->interrupt();
     if (juce::Thread::getCurrentThread() != worker_.get()) {
-        worker_->waitForThreadToExit(-1);
-        worker_.reset();
+        if (!worker_->waitForThreadToExit(150))
+            retiredWorkers_.push_back(std::move(worker_));
+        else
+            worker_.reset();
     }
-    streaming_.store(false, std::memory_order_release);
 }
 
 } // namespace openui

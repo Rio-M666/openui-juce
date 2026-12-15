@@ -915,7 +915,7 @@ void llmStreamEndToEndMock() {
     std::atomic<bool> stopServer{false};
     std::atomic<int> requestCount{0};
     std::thread server([&] {
-        while (!stopServer.load() && requestCount.load() < 2) {
+        while (!stopServer.load() && requestCount.load() < 4) {
             if (listener.waitUntilReady(true, 100) <= 0)
                 continue;
             std::unique_ptr<juce::StreamingSocket> client(listener.waitForNextConnection());
@@ -942,13 +942,28 @@ void llmStreamEndToEndMock() {
                     client->write(ev, static_cast<int>(std::strlen(ev)));
                     std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
-            } else {
+            } else if (n == 2) {
                 const std::string errResp =
                     "HTTP/1.1 500 Internal Server Error\r\n"
                     "Content-Type: application/json\r\n"
                     "Connection: close\r\n\r\n"
                     "{\"error\":{\"message\":\"mock upstream failure\"}}";
                 client->write(errResp.data(), static_cast<int>(errResp.size()));
+            } else if (n == 3) {
+                const std::string truncResp =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Connection: close\r\n\r\n"
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"root = Stack([a])\\n\"}}]}\n\n";
+                client->write(truncResp.data(), static_cast<int>(truncResp.size()));
+            } else {
+                const std::string bigResp =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Connection: close\r\n\r\n"
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"01234567890123456789012345678901234567890123456789\"}}]}\n\n"
+                    "data: [DONE]\n\n";
+                client->write(bigResp.data(), static_cast<int>(bigResp.size()));
             }
             client->close();
         }
@@ -1025,10 +1040,42 @@ void llmStreamEndToEndMock() {
     while (!done.load() && std::chrono::steady_clock::now() < deadline2)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     client.cancel();
+    CHECK(done.load() && err.contains("500"));
+
+    // Verify unexpected mid-stream disconnect (no [DONE] / no finish_reason) reports an error.
+    done.store(false);
+    err.clear();
+    CHECK(client.start(cfg, "truncated", {
+        nullptr,
+        [&] { done.store(true); },
+        [&](const String& msg) { err = msg; done.store(true); }
+    }));
+    const auto deadline3 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done.load() && std::chrono::steady_clock::now() < deadline3)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    client.cancel();
+    CHECK(done.load() && err.containsIgnoreCase("disconnected"));
+
+    // Verify maxResponseBytes cap prevents runaway memory usage.
+    done.store(false);
+    err.clear();
+    auto capped = cfg;
+    capped.maxResponseBytes = 40;
+    CHECK(client.start(capped, "oversize", {
+        nullptr,
+        [&] { done.store(true); },
+        [&](const String& msg) { err = msg; done.store(true); }
+    }));
+    const auto deadline4 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done.load() && std::chrono::steady_clock::now() < deadline4)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const auto genBeforeCancel = client.currentGeneration();
+    client.cancel();
+    CHECK(client.currentGeneration() > genBeforeCancel);
     stopServer.store(true);
     listener.close();
     server.join();
-    CHECK(done.load() && err.contains("500"));
+    CHECK(done.load() && err.containsIgnoreCase("maximum allowed size"));
 }
 
 void stableIdVsAnonymousPrepend() {
@@ -1089,6 +1136,38 @@ void stableIdVsAnonymousPrepend() {
     }
 }
 
+void streamingPatchSession() {
+    auto session = newSession();
+    success(session->push("root = Stack([a])\n$gain = 0.3\na = Text($gain)\n", true));
+    success(session->writeState("$gain", 0.8));
+
+    // Partial chunk without newline keeps existing root intact.
+    const auto p1 = session->pushPatch("$extra = \"hi", false);
+    success(p1);
+    CHECK(p1.streaming && p1.root && p1.root->children.size() == 1);
+    expectJson(p1.state["$gain"], 0.8);
+
+    // Complete lines merge incrementally without resetting $gain.
+    const auto p2 = session->pushPatch("\"\nb = Text($extra)\nroot = Stack([a, b])\n", false);
+    success(p2);
+    CHECK(p2.root && p2.root->children.size() == 2);
+    expectJson(p2.state["$gain"], 0.8);
+
+    // Cancel restores pre-patch structure while preserving user state.
+    const auto cancelled = session->cancelPatch();
+    success(cancelled);
+    CHECK(!cancelled.streaming && cancelled.root && cancelled.root->children.size() == 1);
+    expectJson(cancelled.state["$gain"], 0.8);
+
+    // Finalized streaming patch commits source and keeps user-edited $gain.
+    success(session->pushPatch("$gain = 0.1\nb = Text(\"added\")\n", false));
+    const auto fin = session->pushPatch("root = Stack([a, b])\n", true);
+    success(fin);
+    CHECK(!fin.streaming && fin.root && fin.root->children.size() == 2);
+    expectJson(fin.state["$gain"], 0.8);
+    CHECK(session->currentSource().contains("b = Text(\"added\")"));
+}
+
 struct Suite {
     int passed = 0;
     int failed = 0;
@@ -1123,6 +1202,7 @@ int main() {
     tests.run("Binding edited during streaming", editWhileStreaming);
     tests.run("SSE extractor and OpenUI system prompt", sseExtractorAndPrompt);
     tests.run("LlmStreamClient mock HTTP SSE end-to-end", llmStreamEndToEndMock);
+    tests.run("Streaming incremental patch session & rollback", streamingPatchSession);
     tests.run("Stable ID vs anonymous prepend boundary", stableIdVsAnonymousPrepend);
     for (auto area : {"streaming", "actions", "state"}) {
         auto cases = fixtures.getChildFile(area).findChildFiles(File::findDirectories, false, "0*");

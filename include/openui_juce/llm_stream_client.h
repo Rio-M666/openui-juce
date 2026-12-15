@@ -17,6 +17,7 @@ struct LlmConfig {
     juce::String reasoningEffort;
     double temperature = 0.2;
     int timeoutMs = 60000;
+    size_t maxResponseBytes = 512 * 1024;
 
     /** Load defaults from OPENAI_BASE_URL, OPENAI_API_KEY, and OPENAI_MODEL. */
     static LlmConfig fromEnvironment();
@@ -40,6 +41,8 @@ public:
     void reset();
     Result feedBytes(const char* data, size_t numBytes);
     Result finish();
+    bool sawTerminalSignal() const noexcept { return sawTerminalSignal_; }
+    bool sawAnyEvent() const noexcept { return sawAnyEvent_; }
 
 private:
     juce::String stripFenceDelta(const juce::String& rawDelta);
@@ -49,6 +52,8 @@ private:
     bool sawFirstLine_ = false;
     bool insideFence_ = false;
     bool finished_ = false;
+    bool sawTerminalSignal_ = false;
+    bool sawAnyEvent_ = false;
 };
 
 /**
@@ -86,15 +91,25 @@ public:
                const juce::String& userPrompt,
                Callbacks callbacks);
 
-    /** Cancel any active stream and wait for the worker thread to exit cleanly. */
+    /**
+     * Cancel any active stream, invalidate its generation token immediately, and
+     * avoid stalling the calling (UI) thread if a remote socket is slow to abort.
+     */
     void cancel();
 
-    bool isStreaming() const noexcept { return streaming_.load(std::memory_order_acquire); }
+    /** Monotonic token incremented on every start() and cancel() to reject stale async events. */
+    uint64_t currentGeneration() const noexcept { return activeGeneration_->load(std::memory_order_acquire); }
+
+    bool isStreaming() const noexcept { return streaming_->load(std::memory_order_acquire); }
 
 private:
     class WorkerThread;
+    void pruneRetiredWorkers();
+
     std::unique_ptr<WorkerThread> worker_;
-    std::atomic<bool> streaming_{false};
+    std::vector<std::unique_ptr<WorkerThread>> retiredWorkers_;
+    std::shared_ptr<std::atomic<uint64_t>> activeGeneration_;
+    std::shared_ptr<std::atomic<bool>> streaming_;
 };
 
 } // namespace openui

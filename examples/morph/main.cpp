@@ -10,6 +10,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -691,6 +692,10 @@ struct Morph final : juce::Component, private juce::Timer {
     bool liveLlmMode = false;
     bool llmGotContent = false;
     int llmThinkingChunks = 0;
+    uint64_t activeLlmGen = 0;
+    std::mutex pendingChunkMutex;
+    String pendingChunks;
+    std::atomic<bool> chunkFlushScheduled {false};
     size_t stage = 0;
     double due = 0;
 
@@ -717,10 +722,17 @@ struct Morph final : juce::Component, private juce::Timer {
         promptInput.onReturnKey = [this] { startLiveLlm(); };
         generate.onClick = [this] {
             if (llm.isStreaming()) {
+                ++activeLlmGen;
                 llm.cancel();
+                {
+                    const std::lock_guard<std::mutex> lock(pendingChunkMutex);
+                    pendingChunks.clear();
+                }
+                chunkFlushScheduled.store(false, std::memory_order_release);
+                renderer.cancelPatchStream();
                 generate.setButtonText("Generate (LLM)");
-                hostMessage = "Live LLM stopped. Audio never stopped.";
-                repaint(code);
+                hostMessage = "Live LLM stopped. Existing UI & audio preserved.";
+                repaint();
             } else {
                 startLiveLlm();
             }
@@ -741,7 +753,13 @@ struct Morph final : juce::Component, private juce::Timer {
             repaint(code);
         };
         replay.onClick = [this] {
+            ++activeLlmGen;
             llm.cancel();
+            {
+                const std::lock_guard<std::mutex> lock(pendingChunkMutex);
+                pendingChunks.clear();
+            }
+            chunkFlushScheduled.store(false, std::memory_order_release);
             liveLlmMode = false;
             generate.setButtonText("Generate (LLM)");
             due = 0;
@@ -798,6 +816,35 @@ struct Morph final : juce::Component, private juce::Timer {
         stopTimer();
     }
 
+    void flushPendingChunks(uint64_t gen) {
+        chunkFlushScheduled.store(false, std::memory_order_release);
+        String batch;
+        {
+            const std::lock_guard<std::mutex> lock(pendingChunkMutex);
+            batch = std::move(pendingChunks);
+            pendingChunks.clear();
+        }
+        if (gen != activeLlmGen || batch.isEmpty())
+            return;
+        if (!llmGotContent) {
+            llmGotContent = true;
+            hostMessage = "Patching live UI incrementally (existing knobs & audio preserved)...";
+            source.applyColourToAllText(theme.textPrimary);
+            source.setColour(juce::TextEditor::textColourId, theme.accent);
+            source.moveCaretToEnd();
+            source.insertTextAtCaret("\n// Live LLM incremental patch\n");
+        }
+        renderer.pushPatchChunk(batch, false);
+        lastPush = renderer.lastMetrics();
+        if (initialGain == nullptr)
+            initialGain = find("gainKnob");
+        source.setColour(juce::TextEditor::textColourId, theme.accent);
+        source.moveCaretToEnd();
+        source.insertTextAtCaret(batch);
+        source.moveCaretToEnd();
+        repaint();
+    }
+
     void startLiveLlm() {
         auto config = openui::LlmConfig::fromEnvironment();
         const bool defaultOpenAi = config.baseUrl.containsIgnoreCase("api.openai.com");
@@ -814,75 +861,83 @@ struct Morph final : juce::Component, private juce::Timer {
         liveLlmMode = true;
         llmGotContent = false;
         llmThinkingChunks = 0;
-        hostMessage = "Connecting to " + config.model + " (audio keeps running)...";
-        source.clear();
-        // Keep current rack & waveform live while the model thinks; reset UI only
-        // when the first OpenUI Lang content chunk arrives. Audio never stops.
-        config.systemPrompt = openui::buildOpenUiSystemPrompt(
-            librarySpec(),
-            "You are controlling a live JUCE audio synthesizer. Use ONLY the exact component signatures listed above "
-            "(never pass CSS/Tailwind class strings or extra arguments). Always keep WaveformScope and LevelMeter in a Row, "
-            "and use Knob with names \"gain\", \"tone\", \"sub\", \"delay\" bound to $gain, $tone, $sub, $delay (0..1), "
-            "plus Toggle(\"warmth\", \"Analog Warmth\", $warmth) and preset Button actions using @Set(...). "
-            "Choose sensible initial values matching the user's request.");
+        {
+            const std::lock_guard<std::mutex> lock(pendingChunkMutex);
+            pendingChunks.clear();
+        }
+        chunkFlushScheduled.store(false, std::memory_order_release);
+        const auto existingSource = renderer.currentSource();
+        hostMessage = "Connecting to " + config.model + " (existing UI & audio stay live)...";
+        // Stream an incremental OpenUI patch onto the live session so existing widgets
+        // (including any knob being actively dragged) and audio keep running untouched.
+        String domain =
+            "You are patching a LIVE JUCE audio synthesizer UI in place. Use ONLY the exact component signatures listed above "
+            "(never pass CSS/Tailwind class strings or extra arguments). Output ONLY the OpenUI Lang statements to add or update "
+            "(incremental patch). PRESERVE existing statement names (root, header, monitors, scope, meter, rack, controls, gainKnob, "
+            "toneKnob, subKnob, delayKnob, fxCard) when modifying containers so live widgets and active user drags are never destroyed. "
+            "Use Knob (0..1 range) or Slider bound to $vars for audio parameters (gain, tone, sub, delay/ambience, drive/warmth), "
+            "Toggle for analog warmth, and Button with @Set(...) for presets. Choose sensible values matching the user's request.";
+        if (existingSource.isNotEmpty())
+            domain << "\nCurrent live OpenUI Lang program:\n" << existingSource;
+        config.systemPrompt = openui::buildOpenUiSystemPrompt(librarySpec(), domain);
         generate.setButtonText("Stop LLM");
         juce::Component::SafePointer<Morph> safe(this);
+        const uint64_t expectedGen = ++activeLlmGen;
         const bool started = llm.start(config, userPrompt, {
-            [safe](const String& chunk) {
-                juce::MessageManager::callAsync([safe, chunk] {
-                    if (safe == nullptr) return;
-                    if (!safe->llmGotContent) {
-                        safe->llmGotContent = true;
-                        safe->initialGain = nullptr;
-                        safe->renderer.reset();
-                        safe->hostMessage = "Streaming OpenUI Lang live (audio never stops)...";
-                    }
-                    safe->renderer.pushChunk(chunk, false);
-                    safe->lastPush = safe->renderer.lastMetrics();
-                    if (safe->initialGain == nullptr)
-                        safe->initialGain = safe->find("gainKnob");
-                    safe->source.setColour(juce::TextEditor::textColourId, safe->theme.accent);
-                    safe->source.moveCaretToEnd();
-                    safe->source.insertTextAtCaret(chunk);
-                    safe->source.moveCaretToEnd();
-                    safe->repaint();
-                });
+            [safe, expectedGen](const String& chunk) {
+                if (safe == nullptr) return;
+                {
+                    const std::lock_guard<std::mutex> lock(safe->pendingChunkMutex);
+                    safe->pendingChunks += chunk;
+                }
+                if (!safe->chunkFlushScheduled.exchange(true, std::memory_order_acq_rel)) {
+                    juce::MessageManager::callAsync([safe, expectedGen] {
+                        if (safe != nullptr)
+                            safe->flushPendingChunks(expectedGen);
+                    });
+                }
             },
-            [safe] {
-                juce::MessageManager::callAsync([safe] {
-                    if (safe == nullptr) return;
+            [safe, expectedGen] {
+                juce::MessageManager::callAsync([safe, expectedGen] {
+                    if (safe == nullptr || safe->activeLlmGen != expectedGen) return;
+                    safe->flushPendingChunks(expectedGen);
                     if (safe->llmGotContent) {
-                        safe->renderer.pushChunk({}, true);
+                        safe->renderer.pushPatchChunk({}, true);
                         safe->lastPush = safe->renderer.lastMetrics();
-                        safe->hostMessage = "Live LLM UI ready. Audio never stopped.";
+                        safe->hostMessage = safe->sameGain()
+                            ? "Live LLM patch applied. Gain pointer & audio preserved."
+                            : "Live LLM UI ready. Audio never stopped.";
                     } else {
+                        safe->renderer.cancelPatchStream();
                         safe->hostMessage = "LLM finished without OpenUI content.";
                     }
                     safe->generate.setButtonText("Generate (LLM)");
                     safe->repaint();
                 });
             },
-            [safe](const String& err) {
-                juce::MessageManager::callAsync([safe, err] {
-                    if (safe == nullptr) return;
+            [safe, expectedGen](const String& err) {
+                juce::MessageManager::callAsync([safe, expectedGen, err] {
+                    if (safe == nullptr || safe->activeLlmGen != expectedGen) return;
+                    safe->renderer.cancelPatchStream();
                     safe->generate.setButtonText("Generate (LLM)");
-                    safe->hostMessage = "LLM error: " + err;
+                    safe->hostMessage = "LLM error (UI preserved): " + err;
                     safe->repaint();
                 });
             },
-            [safe](const String&) {
-                juce::MessageManager::callAsync([safe] {
-                    if (safe == nullptr || safe->llmGotContent) return;
+            [safe, expectedGen](const String&) {
+                juce::MessageManager::callAsync([safe, expectedGen] {
+                    if (safe == nullptr || safe->activeLlmGen != expectedGen || safe->llmGotContent) return;
                     ++safe->llmThinkingChunks;
                     if (safe->llmThinkingChunks == 1 || safe->llmThinkingChunks % 15 == 0) {
                         safe->hostMessage = "Thinking... (" + String(safe->llmThinkingChunks)
-                                          + " reasoning chunks, audio keeps running)";
+                                          + " reasoning chunks, UI & audio stay live)";
                         safe->repaint(safe->code);
                     }
                 });
             }
         });
         if (!started) {
+            ++activeLlmGen;
             generate.setButtonText("Generate (LLM)");
             hostMessage = "Could not start LLM stream.";
         }
@@ -1175,6 +1230,41 @@ int selfTest() {
         app.step.onClick();
         check();
         require(app.stage == 3 && app.sameGain() && !app.due, "Manual stream");
+
+        // Verify Mid-drag Live LLM Streaming Patch preserves Gain pointer, active drag,
+        // user-edited $gain, and live audio while adding new AI-generated controls!
+        {
+            app.liveLlmMode = true;
+            auto* liveGain = dynamic_cast<Knob*>(app.find("gainKnob"));
+            require(liveGain != nullptr, "Missing liveGain before LLM patch");
+            const auto patchStart = liveGain->getLocalBounds().getCentre().toFloat();
+            const auto patchDown = juce::Time::getCurrentTime();
+            const auto patchMouse = [&](float delta) {
+                return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(),
+                                        patchStart.translated(0, -delta * liveGain->getMouseDragSensitivity()),
+                                        juce::ModifierKeys::leftButtonModifier, 1, 0, 0, 0, 0, liveGain, liveGain,
+                                        juce::Time::getCurrentTime(), patchStart, patchDown, 1, delta != 0);
+            };
+            liveGain->mouseDown(patchMouse(0));
+            liveGain->mouseDrag(patchMouse(0.35f)); // 0.30 + 0.35 = 0.65
+            const double draggedGain = liveGain->getValue();
+            require(std::abs(draggedGain - 0.65) < 1e-4, "Mid-drag gain setup");
+
+            const auto blocksBeforePatch = synth.blocks.load();
+            renderer.pushPatchChunk("$gain = 0.15\n$drive = 0.75\n", false);
+            renderer.pushPatchChunk("driveKnob = Knob(\"drive\", \"Tube Drive\", $drive, 0, 1, \"%\")\n", false);
+            renderer.pushPatchChunk("controls = Row([gainKnob, toneKnob, subKnob, delayKnob, driveKnob])\n", true);
+            check();
+            require(app.find("gainKnob") == liveGain && app.sameGain(), "Live LLM patch replaced gainKnob");
+            require(liveGain->getThumbBeingDragged() == 0, "Live LLM patch dropped active drag");
+            require(std::abs(double(frame.state["$gain"]) - 0.65) < 1e-4 && std::abs(synth.gain.load() - 0.65f) < 1e-4f,
+                    "Live LLM patch overwrote user-dragged $gain");
+            require(app.find("driveKnob") != nullptr && std::abs(synth.warmthAmount.load() - 0.75f) < 1e-4f,
+                    "Live LLM patch did not mount driveKnob or sync warmthAmount");
+            liveGain->mouseUp(patchMouse(0.35f));
+            std::this_thread::sleep_for(15ms);
+            require(synth.blocks.load() > blocksBeforePatch, "Audio stalled during Live LLM patch");
+        }
 
         // Verify Live LLM-style UI (built-in Sliders, custom ranges, aliased names) drives DSP atomics.
         app.liveLlmMode = true;

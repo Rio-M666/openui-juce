@@ -11,62 +11,64 @@
 ## 1. Submission Form Copy (English)
 
 - **Project Name**: `OpenUI for JUCE`
-- **One-line Description**: `Native C++17 streaming OpenUI Lang renderer for JUCE — zero WebView, live LLM SSE streaming, stable-ID reconciliation, and audio-safe UI morphing.`
+- **One-line Description**: `AI-generated native JUCE interfaces in C++17 that evolve mid-interaction — zero WebView, live LLM streaming patches, and uninterrupted real-time audio.`
 - **Track**: `Renderer`
 - **Repository URL**: `https://github.com/Rio-M666/openui-juce`
 
 ---
 
-## 2. 60-Second Demo Video Script (High-Impact Narrative, English Subtitles)
+## 2. 60-Second Demo Video Script (Focused 5-Beat Arc, English Subtitles)
 
-*Keep the pacing crisp and visual—let live audio, waveforms, and native controls do the talking instead of crowding every feature into 60 seconds.*
+*Keep the pacing visual and uncut where it counts—prove mid-drag continuity first, then general-purpose library reuse, then hard engineering numbers.*
 
-### `0:00 – 0:05` | Hook: Live Audio + Moving Waveform First
-- **Visual**: Open `./build/openui_morph` immediately (no static slide first!). Audio is already playing softly, WaveformScope and LevelMeter are moving, hand starts dragging the **Gain** knob.
+### `0:00 – 0:05` | Hook: Live Audio + Moving Waveform Immediately
+- **Visual**: Open `./build/openui_morph` directly (no intro slide). Audio is already playing softly, `WaveformScope` and `LevelMeter` are alive, cursor starts dragging the **Gain** rotary knob.
 - **Title overlay (top/subtle)**: `OpenUI for JUCE — Native C++ Renderer`
 - **Subtitle**: *"What if AI could rebuild your interface while you're using it?"*
 
-### `0:05 – 0:25` | Main Proof: Mid-Drag UI Morphing (Offline + Live LLM)
+### `0:05 – 0:25` | Main Proof (Uncut): Mid-Drag Streaming & Live LLM Patch
 - **Visual**:
-  1. (`0:05–0:15`) Keep dragging **Gain** upward without releasing. At ~600ms **Tone** streams in right beside it (`Gain same_ptr=YES`, `xruns=0`). Keep dragging Gain, then turn Tone, then let **Sub / Delay / Analog Warmth / Presets** arrive and click **Warm Pad** — waveform and sound visibly morph smoothly.
-  2. (`0:15–0:25`, if API key or local Ollama is available) Click **Generate (LLM)** with `"Make this sound warmer and give me controls to adjust the ambience"` — real SSE tokens stream into the left pane and native JUCE controls build live on the right while audio never stops.
+  1. (`0:05–0:14`) Keep dragging **Gain** upward without releasing. **Tone**, then **Sub / Delay / Analog Warmth / Presets** stream into the rack beside it (`Gain same_ptr=YES`, `xruns=0`). Turn **Tone** and click **Warm Pad** so the sound and waveform visibly transform.
+  2. (`0:14–0:25`) Type `"Make this sound warmer and add ambience controls"` and click **Generate (LLM)** — live SSE tokens patch the running UI in place (`pushPatchChunk`) while audio keeps playing and new AI-generated controls immediately modulate the synth.
 - **Subtitle**:
-  - `0:06`: *"New controls stream in mid-drag — same JUCE Slider pointer, zero audio xruns."*
-  - `0:16`: *"Powered by real OpenUI Lang SSE streaming over JUCE's native network stack."*
+  - `0:06`: *"New native controls stream in mid-drag — same JUCE Slider pointer, zero audio xruns."*
+  - `0:15`: *"Live LLM streaming patches evolve the interface in place without dropping interaction or sound."*
 
 ### `0:25 – 0:40` | General-Purpose Proof: Same Library, Zero Audio Code
-- **Visual**: Cut cleanly to `./build/openui_kitchen_sink`. Switch mode to **`1-char`**, hit **Play** (or show completion + type an invalid email → red validation error → fix it → click **Send ticket** showing structured `onHostEvent`, then **Apply Patch** keeping the typed note intact).
+- **Visual**: Cut cleanly to `./build/openui_kitchen_sink`. Stream a form (`1-char` or `Predefined`), type an invalid email → instant inline validation error → fix it → click **Send ticket** showing structured `onHostEvent`, then click **Apply Patch** preserving the typed note.
 - **Subtitle**:
-  - `0:25`: *"Same C++17 library, completely general-purpose — zero WebView, zero HTML."*
-  - `0:33`: *"Two-way $state bindings, live spec validation, and incremental patches that preserve user edits."*
+  - `0:25`: *"Same C++17 renderer library, zero audio code — zero WebView, zero HTML."*
+  - `0:33`: *"Two-way $state bindings, live validation rules, and incremental patches that keep user input."*
 
-### `0:40 – 0:52` | Credibility by the Numbers
-- **Visual**: Clean dark typographic metrics card (matching the app's `#0f141a` / `#38d9a9` aesthetic) + 6-line CMake/C++ snippet (`openui::RendererComponent` + `registry().registerComponent`):
+### `0:40 – 0:50` | Credibility by the Numbers
+- **Visual**: Clean dark typographic metrics card (`#0f141a` / `#38d9a9`):
   - **`57 / 59`** OpenUI 1.0 conformance fixtures (`0 fail`, `12/12` interactions)
-  - **`9.4 ms`** P50 update at **1,000 live native widgets** (`0.39 ms` @ 20 widgets, `0.24 ms` layout)
-  - **`0`** CoreAudio XRuns mid-drag* · **`18`** built-in native widgets + custom registry
-  - Footnote: `*Measured on Apple Silicon M1 Air (Release build; CoreAudio built-in speaker probe).`
+  - **`18`** built-in native JUCE widgets + custom `ComponentRegistry`
+  - **`9.35 ms`** P50 pipeline update at **1,000 live widgets** (`0.38 ms` @ 20 widgets, 100 iters, excl. GPU raster)
+  - **`0`** CoreAudio XRuns mid-drag*
+  - Footnote: `*Apple Silicon M1 Air Release build; CoreAudio built-in speaker continuity probe.`
 - **Subtitle**:
-  - `0:40`: *"57 of 59 OpenUI 1.0 fixtures passing, sub-10ms updates even at 1,000 native widgets."*
-  - `0:47`: *"Drop it into any JUCE CMake app and register your own C++ components."*
+  - `0:40`: *"57 of 59 OpenUI 1.0 fixtures passing, 18 native widgets, 9.35 ms P50 update at 1,000 nodes."*
 
-### `0:52 – 1:00` | Closing Brand Card
-- **Visual**:
+### `0:50 – 1:00` | Drop-In CMake SDK & Closing
+- **Visual**: 6-line CMake + C++ snippet (`add_subdirectory` + `openui::RendererComponent` + `registry().registerComponent`) fading cleanly into the closing brand card:
   - **`OpenUI for JUCE`**
   - *`The interface changes. The music never stops.`*
   - `Native C++17 · Open Source · Zero WebView`
   - `github.com/Rio-M666/openui-juce`
+- **Subtitle**:
+  - `0:50`: *"Drop openui-juce into any JUCE CMake project and register your own native C++ widgets."*
 
 ---
 
 ## 3. Public Post Drafts (Post ONLY after saving build on burnthechat.com)
 
 ### X (Twitter) Draft
-> Built **OpenUI for JUCE** for Burn The Chat (Renderer track) — a native C++17 streaming OpenUI Lang renderer for JUCE with zero WebView.
+> Built **OpenUI for JUCE** for Burn The Chat (Renderer track) — AI-generated native JUCE interfaces in C++17 that evolve while you're using them. Zero WebView.
 >
-> - Mid-drag native UI morphing + Live LLM SSE streaming (`0` audio xruns)
-> - 18 built-in widgets + extensible `ComponentRegistry`
-> - 57/59 OpenUI 1.0 fixtures passing (0 fail) · 9.4 ms P50 at 1,000 widgets
+> - Mid-drag native UI morphing & Live LLM streaming patches (`same_ptr=YES`, `0` CoreAudio xruns)
+> - 18 native JUCE widgets + extensible `ComponentRegistry`
+> - 57/59 OpenUI 1.0 fixtures passing (0 fail) · 9.35 ms P50 at 1,000 widgets
 >
 > *"The interface changes. The music never stops."*
 >
@@ -76,14 +78,14 @@
 > @openuidev #BurnTheChat #OpenUI #JUCE #Cpp
 
 ### LinkedIn Draft
-> Excited to share my Burn The Chat (Renderer track) submission: **OpenUI for JUCE** — a native C++17 streaming OpenUI Lang renderer for JUCE with zero WebView.
+> Excited to share my Burn The Chat (Renderer track) submission: **OpenUI for JUCE** — AI-generated native interfaces in C++17 that evolve while you're using them, with zero WebView.
 >
-> Generative UI shouldn't stop at the browser. `openui-juce` brings OpenUI Lang into real-time native C++ applications through a panic-safe Rust C ABI bridge, a headless stable-ID reconciler, 18 native JUCE widgets, an extensible `ComponentRegistry`, and a zero-extra-dependency OpenAI-compatible SSE streaming client.
+> `openui-juce` brings OpenUI Lang into real-time native C++ applications through a panic-safe Rust C ABI bridge, a headless stable-ID reconciler, 18 native JUCE widgets, an extensible `ComponentRegistry`, and a native SSE client supporting state-preserving live LLM streaming patches (`pushPatchChunk`).
 >
 > Highlights:
-> - **Real-time continuity**: Dragging a live audio knob while new controls stream in preserves the exact `juce::Slider` instance with zero CoreAudio xruns
-> - **General-purpose**: The same `openui::juce` library powers both a Streaming Playground (`kitchen-sink` with forms, live validation, queries, and §7 patches) and a lock-free audio synthesizer (`morph`)
-> - **Verified at scale**: 57/59 official OpenUI 1.0 conformance fixtures passing (0 fail, 2 skipped for upstream custom function hook), 9.36 ms P50 updates at 1,000 live native widgets, and macOS + Ubuntu CI including third-party CMake consumer verification
+> - **Mid-drag continuity**: Streaming new controls — offline or from a live LLM — preserves existing `juce::Component` instances, active drags, user edits, and uninterrupted CoreAudio synthesis (`0` xruns)
+> - **General-purpose library**: The same `openui::juce` CMake target powers both a Streaming Playground (`kitchen-sink` with forms, live validation, queries, and §7 patches) and a lock-free audio synthesizer (`morph`), plus a verified standalone third-party CMake consumer
+> - **Verified rigorously**: 57/59 official OpenUI 1.0 fixtures passing (0 fail, 2 skipped for upstream custom function hook), 100-iteration Release benchmarks (9.35 ms P50 state update at 1,000 widgets; 1.45 ms P50 structural churn at 110 widgets), and macOS + Ubuntu CI
 >
 > *"The interface changes. The music never stops."*
 >

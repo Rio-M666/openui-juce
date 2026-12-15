@@ -179,6 +179,36 @@ pub unsafe extern "C" fn openui_session_push(
 }
 
 /// # Safety
+/// A non-null patch chunk must be readable for len bytes.
+#[no_mangle]
+pub unsafe extern "C" fn openui_session_push_patch(
+    handle: Handle,
+    chunk: *const c_char,
+    len: usize,
+    is_final: bool,
+) -> Output {
+    call(handle, |s| Ok(s.push_patch(text(chunk, len)?, is_final)))
+}
+
+#[no_mangle]
+pub extern "C" fn openui_session_cancel_patch(handle: Handle) -> Output {
+    call(handle, |s| Ok(s.cancel_patch()))
+}
+
+#[no_mangle]
+pub extern "C" fn openui_session_source(handle: Handle) -> Output {
+    guard(|| {
+        let Some(session) = SESSIONS.lock().unwrap().live.get(&handle.addr()).cloned() else {
+            return ptr::null_mut();
+        };
+        let Ok(session) = session.lock() else {
+            return ptr::null_mut();
+        };
+        output(session.source().to_string())
+    })
+}
+
+/// # Safety
 /// A non-null patch must be readable for len bytes.
 #[no_mangle]
 pub unsafe extern "C" fn openui_session_apply_patch(

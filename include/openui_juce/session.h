@@ -31,6 +31,9 @@ public:
     Snapshot reset();
     Snapshot push(const juce::String& chunk, bool isFinal = false);
     Snapshot applyPatch(const juce::String& patch);
+    Snapshot pushPatch(const juce::String& chunk, bool isFinal = false);
+    Snapshot cancelPatch();
+    juce::String currentSource() const;
     Snapshot writeState(const juce::String& name, const juce::var& value);
     Snapshot setField(const juce::String& formName,
                       const juce::String& componentType,

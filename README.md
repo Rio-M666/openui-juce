@@ -6,27 +6,29 @@
 ![OpenUI 1.0 Fixtures](https://img.shields.io/badge/OpenUI%201.0%20Fixtures-57%2F59%20Pass%20(0%20Fail)-38d9a9)
 ![License: MIT](https://img.shields.io/badge/Library%20License-MIT-blue)
 
-> **Native C++17 streaming OpenUI Lang renderer for JUCE — zero WebView, live LLM SSE streaming, stable-ID reconciliation, and audio-safe UI morphing.**
->
+## AI-generated native interfaces that evolve while you're using them.
+
+An OpenUI renderer for **JUCE**. No WebView. No interrupted audio. No lost interaction during incremental updates.
+
 > *"The interface changes. The music never stops."*
 
 ![OpenUI for JUCE Morph live streaming demo — real native JUCE offscreen frames](docs/assets/morph-demo.gif)
 
-*Real native JUCE frames rendered by `examples/morph`: while dragging the **Gain** rotary knob and synthesizing live audio, OpenUI Lang streams **Tone**, **Sub**, **Delay**, **Analog Warmth**, and `@Set` presets into the rack without breaking pointer identity, drag continuity, or audio callbacks.*
+*Real native JUCE frames rendered by `examples/morph`: while actively dragging the **Gain** rotary knob and synthesizing live audio, OpenUI Lang streams **Tone**, **Sub**, **Delay**, **Analog Warmth**, and `@Set` presets into the rack without breaking pointer identity, drag continuity, or audio callbacks.*
 
 ---
 
 ## Why `openui-juce`? (What We Built)
 
-Generative UI usually stops at the browser. Real-time desktop and audio applications in C++/JUCE cannot afford an embedded WebView or full-tree teardowns mid-interaction.
+Most generative UI stops at the browser. Real-time desktop and audio software in C++/JUCE cannot afford an embedded WebView or full-tree teardowns mid-drag.
 
-Built on top of the MIT-licensed [`openui-lang`](https://github.com/wenod/openui-lang) Rust parser/runtime, **`openui-juce`'s core engineering contribution** is bringing streaming generative UI safely into native real-time C++ applications:
+Using the MIT-licensed [`openui-lang`](https://github.com/wenod/openui-lang) Rust parser/runtime for OpenUI Lang evaluation, **`openui-juce`'s own engineering contribution** is the native real-time rendering and streaming lifecycle layer on top:
 
-1. **Stable-ID Tree Reconciler (`openui::Reconciler`)**: UI-framework-independent diffing matching nodes by `(stable_id, type)` with bottom-up removal, type replacement, duplicate-ID repair, and pointer/drag/focus continuity.
-2. **Hardened Rust ↔ C++17 Runtime Bridge (`bridge_c.h`)**: Panic-safe (`catch_unwind`) C ABI preserving statement IDs, streaming `partial` flags, `$binding` values, indexed `Action` plans, validation rules, and `Effect` streams (`Event` / `Fetch` / `Wake` / `Redraw`).
-3. **Extensible Native `ComponentRegistry` + 18 Built-In JUCE Widgets**: Drop-in `openui::RendererComponent` with a studio-dark `Theme`, unknown-component diagnostic fallback (`spec §10`), and a 5-line API to register custom native C++ controls (`Knob`, `WaveformScope`, `LevelMeter`, etc.).
-4. **Live LLM SSE Client (`openui::LlmStreamClient`) + Offline Replay**: Zero-extra-dependency OpenAI-compatible SSE streaming (`POST /chat/completions`, `stream: true`) using JUCE's native networking stack—works with OpenAI, OpenRouter, or local Ollama, while keeping instant zero-API-key offline replay.
-5. **Lifecycle & Real-Time Performance Engineering**: Deferred async teardown of self-removing JUCE widgets (eliminating mid-callback UAF), reentrant FIFO effect queuing, cached text/scrollbar layout (**1,000-node update in 9.36 ms P50**), and lock-free atomic/SPSC audio separation.
+1. **State-Preserving Live LLM Streaming Patches (`pushPatchChunk` / `cancelPatchStream`)**: Feeds the live program (`currentSource()`) back into follow-up LLM prompts and merges complete streamed lines onto the active session in place—so **even live AI edits preserve existing widget pointers (`same_ptr=YES`), active drags, user edits, and audio callbacks**, with clean rollback on cancel or network error.
+2. **Stable-ID Tree Reconciler (`openui::Reconciler`)**: UI-framework-independent C++17 diffing by `(stable_id, type)` with bottom-up teardown, type replacement, deterministic duplicate-ID disambiguation, and zero spurious reparent/resize calls.
+3. **Hardened Rust ↔ C++17 C ABI Bridge (`bridge_c.h`)**: Panic-safe (`catch_unwind`) FFI preserving statement IDs, streaming `partial` flags, `$binding` values, indexed `Action` plans, validation rules, and `Effect` streams (`Event` / `Fetch` / `Wake` / `Redraw`).
+4. **18 Built-In Native JUCE Widgets + Extensible `ComponentRegistry`**: Drop-in `openui::RendererComponent` with a studio-dark `Theme`, unknown-component diagnostic fallback (`spec §10`), deferred async teardown of self-removing widgets (anti-UAF), reentrant FIFO effect queuing, and a 5-line API to register custom C++ controls.
+5. **Production-Hardened Native SSE Client (`openui::LlmStreamClient`)**: Zero-extra-dependency OpenAI-compatible SSE client (`POST /chat/completions`, `stream: true`) with monotonic request generation tokens (rejecting stale async events across stop/restart), non-blocking cancellation, unexpected-disconnect detection, response byte-cap protection, burst chunk coalescing, and instant zero-API-key offline replay.
 
 ---
 
@@ -36,12 +38,12 @@ Built on top of the MIT-licensed [`openui-lang`](https://github.com/wenod/openui
   <tr>
     <td width="50%">
       <strong>1. Real-Time Audio Synth (<code>examples/morph</code>)</strong><br/>
-      Custom <code>Knob</code>, <code>WaveformScope</code>, and <code>LevelMeter</code> registered on <code>openui::RendererComponent</code>. Supports both mid-drag offline streaming and Live LLM prompts (<em>"Make this sound warmer and give me controls to adjust the ambience"</em>).<br/><br/>
+      Custom <code>Knob</code>, <code>WaveformScope</code>, and <code>LevelMeter</code> registered on <code>openui::RendererComponent</code>. Supports mid-drag offline streaming and state-preserving Live LLM patching (<em>"Make this sound warmer and give me controls to adjust the ambience"</em>).<br/><br/>
       <img src="docs/assets/morph.png" alt="Morph real-time audio demo screenshot" />
     </td>
     <td width="50%">
       <strong>2. General-Purpose Playground (<code>examples/kitchen-sink</code>)</strong><br/>
-      Same <code>openui::juce</code> library with zero audio code: forms, live spec validation rules, reactive <code>$state</code>, offline <code>Query</code> tools, <code>§7</code> incremental patches, <code>Predefined / 1-char / Random</code> chunking, Live LLM bar, and real-time latency telemetry.<br/><br/>
+      Same <code>openui::juce</code> library with zero audio code: forms, live spec validation rules, reactive <code>$state</code>, offline <code>Query</code> tools, <code>§7</code> incremental patches, <code>Predefined / 1-char / Random</code> chunking, Live LLM patching, and real-time latency telemetry.<br/><br/>
       <img src="docs/assets/kitchen-sink.png" alt="Kitchen-sink streaming playground screenshot" />
     </td>
   </tr>
@@ -82,19 +84,19 @@ Launch the demos (works 100% offline, no API key needed):
 ./build/openui_minimal
 ```
 
-### Live LLM Mode (Optional — OpenAI, OpenRouter, or Local Ollama)
+### Live LLM Mode (Optional — OpenAI, OpenRouter, Compatible APIs, or Local Ollama)
 
-Both `openui_morph` and `openui_kitchen_sink` include a **Live LLM** prompt bar powered by `openui::LlmStreamClient`:
+Both `openui_morph` and `openui_kitchen_sink` include a **Live LLM** bar powered by `openui::LlmStreamClient` and `RendererComponent::pushPatchChunk()`:
 
 ```bash
-# With OpenAI (or any OpenAI-compatible API)
+# With OpenAI (or any OpenAI-compatible API; optional OPENAI_REASONING_EFFORT=low for reasoning models)
 OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-4o-mini" ./build/openui_morph
 
 # With local Ollama (no API key required)
 OPENAI_BASE_URL="http://localhost:11434/v1" OPENAI_MODEL="qwen2.5-coder:7b" ./build/openui_kitchen_sink
 ```
 
-Type a prompt such as *"Make this sound warmer and give me controls to adjust the ambience"* and click **Generate (LLM)**—tokens stream over SSE directly into `RendererComponent::pushChunk()` while audio keeps running uninterrupted.
+Type a prompt such as *"Make this sound warmer and give me controls to adjust the ambience"* and click **Generate (LLM)**—tokens stream over SSE directly into `RendererComponent::pushPatchChunk()`, evolving the live native UI in place while existing knobs, user edits, and audio keep running.
 
 ---
 
@@ -132,6 +134,8 @@ public:
         addAndMakeVisible(renderer);
         renderer.pushChunk("root = Card([h, msg])\nh = Header(\"Live UI\")\n", false);
         renderer.pushChunk("msg = Text(\"Streamed natively in C++17.\")\n", true);
+        // Later, stream a live LLM edit without destroying existing native controls:
+        // renderer.pushPatchChunk(sseDelta, isFinal);
     }
 
     void resized() override { renderer.setBounds(getLocalBounds()); }
@@ -140,45 +144,70 @@ public:
 
 ---
 
-## Stable-ID Reconciliation Guarantee
+## Native JUCE Widget Coverage Matrix
+
+All 18 built-in OpenUI widgets (plus spec §10 unknown-component fallback and host-registered extensions) are implemented natively in [`src/juce/builtins.cpp`](src/juce/builtins.cpp) using JUCE primitives—zero HTML/WebView:
+
+| OpenUI Widget | Native JUCE Implementation | Reactive `$binding` / Form State | Actions / Rules | Partial Streaming & Reuse |
+|---|---|---|---|---|
+| `Stack`, `Row`, `Card`, `List` | Custom `Component` layout container | — | — | In-place child diff & reorder |
+| `Form` | Scoped `Component` container | Propagates `activeFormName` scope | Form-scoped action snapshots | Preserves child controls |
+| `Header`, `Text`, `TextContent`, `ErrorBanner` | Native `juce::Graphics` + cached `TextLayout` | Renders reactive expressions | — | Incremental text updates, cached wrap |
+| `Badge`, `Metric` | Native `juce::Graphics` vector cards | Renders reactive values / deltas | — | Reused by stable ID |
+| `Table` | Clipped virtualized-paint `Component` | Renders query / reactive rows | — | Only visible rows painted |
+| `Button` | `juce::TextButton` | — | `@Set`, `@Reset`, `@ToAssistant`, custom actions | Pointer & enabled state preserved |
+| `TextInput`, `Input` | `juce::TextEditor` + inline error `Label` | Two-way `$binding` & unbound fields | Live spec §5.4 `rules` validation | Focus & user text preserved while streaming |
+| `Slider` | `juce::Slider` (linear) | Two-way `$binding` & unbound fields | Clamped `min`/`max`/`step` | Pointer & active drag preserved |
+| `Toggle` | `juce::ToggleButton` | Two-way `$binding` (`value`/`checked`) | — | Pointer & user toggle preserved |
+| `Select` | `juce::ComboBox` | Two-way `$binding` & unbound fields | String or `{label, value}` options | Selection preserved across updates |
+| *Unknown type* | Diagnostic fallback card (`spec §10`) | Displays type & props safely | Non-fatal | Never crashes on unknown LLM output |
+| *Host extensions* | `Knob`, `WaveformScope`, `LevelMeter` (`morph`) | Two-way `$binding` + lock-free DSP atomics | Mid-drag stream trigger | `same_ptr=YES` across replay & live patches |
+
+---
+
+## Stable-ID Reconciliation: Guarantees & Boundaries
 
 `decodeSnapshotJson()` assigns every `UiNode` a deterministic ID in priority order:
 
-| Priority | Source | Generated ID | Continuity on Prepend / Reorder |
+| Priority | Source | Generated ID | Continuity Guarantee |
 |---:|---|---|---|
-| 1 | OpenUI statement name (`gain = Knob(...)`) | `stmt:gain` | **Guaranteed** — exact `juce::Component` instance, drag, focus & edits preserved |
-| 2 | Explicit `id` / `key` / `name` prop | `<parent>/key:<val>` | **Guaranteed** within parent — exact instance preserved across prepend & reorder |
-| 3 | Anonymous node (no statement, no key/name) | `<parent>/<Type>[<index>]` | **Positional fallback** (like React index keys): prepending shifts slots deterministically without crashing or duplicating IDs |
+| 1 | OpenUI statement name (`gain = Knob(...)`) | `stmt:gain` | **Guaranteed** — exact `juce::Component` instance, active drag, focus & edits preserved across prepend, reorder, and live streaming patches |
+| 2 | Explicit `id` / `key` / `name` prop | `<parent>/key:<val>` | **Guaranteed within parent** — exact instance preserved across prepend & reorder |
+| 3 | Anonymous node (no statement, no key/name) | `<parent>/<Type>[<index>]` | **Positional fallback** (like React index keys): deterministic and crash-safe, but prepending shifts positional slots |
 
-Duplicate IDs anywhere in a tree are deterministically disambiguated (`#2`, `#3`, ...) so malformed or hostile streams never overwrite or crash live adapters. Both explicit-key preservation and anonymous prepend fallback are explicitly verified in `Stable ID vs anonymous prepend boundary` (`tests/core_tests.cpp`).
+**Explicit boundaries**:
+- Duplicate IDs anywhere in a tree are deterministically disambiguated (`#2`, `#3`, ...) to guarantee crash- and overwrite-safety rather than logical identity across arbitrary reordering.
+- Reusing an `(id, type)` pair preserves the native widget instance and updates its props in place (when not mid-drag/focused); changing a node's component type cleanly retires the old adapter via deferred async deletion and mounts the new widget.
 
 ---
 
 ## Performance Benchmarks (M1 Air 8GB, macOS arm64, Release)
 
-> **Measurement scope**: `Parse` (Rust streaming parse/eval) + `Decode` (`juce::JSON` -> `UiNode`) + `Reconcile` (C++ stable-ID diff) + `Layout` (JUCE bounds layout). Excludes OS/GPU rasterization.
+> **Measurement scope**: `Parse` (Rust streaming parse/eval) + `Decode` (`juce::JSON` -> `UiNode`) + `Reconcile` (C++ stable-ID diff) + `Layout` (JUCE bounds layout). **OS/GPU rasterization is excluded**, so these numbers measure the renderer update pipeline rather than total compositor frame time.
 
-### Scalability: 20 to 1,000 Live Native Widgets (`./build/openui_juce_benchmark`)
+### 1. Reactive State Updates (`./build/openui_juce_benchmark`, 100 iterations each, 100% reuse)
 
-Reproducing reactive state updates across 20–1,000 live native JUCE components (100% instance reuse, `created = 0`):
+| Nodes | Iters | Init ms | **Total P50 ms** | **Total P95 ms** | **Total P99 ms** | **Max ms** | Parse P50 | Decode P50 | Reconcile P50 | Layout P50 | Reused / Created |
+|------:|------:|--------:|-----------------:|-----------------:|-----------------:|-----------:|----------:|-----------:|--------------:|-----------:|-----------------:|
+| **20** | 100 | 31.840 | **0.381** | 0.410 | **0.418** | 0.500 | 0.051 | 0.064 | 0.043 | 0.219 | 20 / 0 |
+| **100** | 100 | 28.323 | **0.993** | 1.018 | **1.059** | 1.081 | 0.230 | 0.269 | 0.254 | 0.216 | 100 / 0 |
+| **500** | 100 | 143.399 | **4.434** | 4.797 | **5.112** | 5.355 | 1.126 | 1.415 | 1.518 | 0.223 | 500 / 0 |
+| **1,000** | 100 | 313.904 | **9.354** | 9.738 | **10.706** | 11.754 | 2.263 | 3.212 | 3.284 | 0.249 | 1,000 / 0 |
 
-| Nodes | Init ms | **Total P50 ms** | **Total P95 ms** | **Total P99 ms** | **Max ms** | Parse P50 | Decode P50 | Reconcile P50 | Layout P50 | Reused / Created |
-|------:|--------:|-----------------:|-----------------:|-----------------:|-----------:|----------:|-----------:|--------------:|-----------:|-----------------:|
-| **20** | 22.535 | **0.387** | 0.417 | 0.515 | 0.515 | 0.055 | 0.068 | 0.043 | 0.220 | 20 / 0 |
-| **100** | 27.613 | **1.004** | 1.039 | 1.108 | 1.108 | 0.239 | 0.270 | 0.255 | 0.216 | 100 / 0 |
-| **500** | 143.847 | **4.556** | 4.866 | 4.933 | 4.933 | 1.173 | 1.448 | 1.555 | 0.226 | 500 / 0 |
-| **1,000** | 287.122 | **9.357** | 10.170 | 10.258 | 10.258 | 2.260 | 3.219 | 3.304 | 0.244 | 1,000 / 0 |
+### 2. Structural Patch Churn (100 iterations each: +10 created / -10 removed + reorder in-place)
 
-*Even at **1,000 live native widgets**, P99 update time is **10.26 ms** (comfortably inside a 16.67 ms 60 fps frame budget). Eliminating scrollbar-width cache ping-pong in `RendererComponent::updateLayout()` plus prop-equality short-circuiting in `TextBlock` cut 1,000-node Layout P50 from 272.6 ms down to **0.244 ms**.*
+| Nodes | Iters | Churn | **Total P50 ms** | **Total P95 ms** | **Total P99 ms** | **Max ms** | Reconcile P50 | Layout P50 | Reused / Created / Removed |
+|------:|------:|------:|-----------------:|-----------------:|-----------------:|-----------:|--------------:|-----------:|---------------------------:|
+| **30** | 100 | +10 / -10 | **0.392** | 0.403 | **0.420** | 0.438 | 0.074 | 0.001 | 20 / 10 / 10 |
+| **110** | 100 | +10 / -10 | **1.448** | 1.546 | **1.702** | 1.844 | 0.314 | 0.002 | 100 / 10 / 10 |
+| **510** | 100 | +10 / -10 | **7.137** | 10.142 | **13.848** | 14.707 | 1.730 | 0.006 | 500 / 10 / 10 |
 
-### Continuous Streaming & Audio Soak (15 s, 48 kHz / 256-sample Simulated Audio Thread)
-- **718 continuous UI stream frames** (`Random` chunking + periodic reset): `P50 = 1.694 ms`, `P95 = 3.930 ms`, `P99 = 10.401 ms`, **`Max = 13.325 ms`**
-- **2,814 audio blocks**, **`sim_late_callbacks = 0`**
+### 3. Continuous Streaming Soak (15 s, simulated 48 kHz / 256-sample audio thread, non-CoreAudio)
+- **641 continuous UI stream frames** (`Random` chunking + periodic reset): `P50 = 2.050 ms`, `P95 = 3.989 ms`, `P99 = 10.834 ms`, **`Max = 11.579 ms`**
+- **2,815 simulated audio blocks**, **`sim_late_callbacks = 0`**, non-eliminated DSP energy checksum `122.900`
 
-### Demo & Real Audio Hardware Measurements
-- `kitchen-sink` Release (`Support Form` 20 nodes / 1,388 1-char chunks): **`1.43 ms`**, `Live Query` (11 nodes): **`0.83 ms`**, `Incremental Patch`: **`0.95 ms`**
-- `morph` Release (`--self-test`): Chunk 2 Tone insert **`3.64 ms`**, Chunk 3 Sub+Delay+Presets insert **`7.03 ms`**, `Gain same_ptr=YES`
-- Real macOS CoreAudio hardware continuity probe (built-in speaker): mid-drag `Tone` insert **`0.723 ms`**, `blocks = 187 -> 1426`, **`xruns = 0,0`**, audible check confirmed no dropouts or clicks
+### 4. Real Audio Hardware Probe (macOS CoreAudio, built-in speaker)
+- Mid-drag `Tone` insert: **`0.723 ms`** parse-to-layout, `blocks = 187 -> 1426`, **`xruns = 0,0`**, audible verification confirmed zero dropouts or clicks.
 
 ---
 
@@ -192,13 +221,13 @@ ctest --test-dir build --output-on-failure -V
 ./build/openui_minimal --self-test && ./build/openui_kitchen_sink --self-test && ./build/openui_morph --self-test
 ```
 
-| Layer | Suite | Result | Details |
+| Layer | Suite | Result | What It Proves |
 |---|---|---:|---|
-| **1. Rust C ABI Bridge** | `bridge_tests.rs` | **13 / 13 PASS** | FFI safety, panic boundary, 1-char vs batch, bindings, queries/mutations/wake, patches, rules |
-| **1. Official OpenUI 1.0 Conformance** | `conformance_bridge.rs` | **57 / 59 PASS** (2 skip, 0 fail) | All 8 fixture areas + **12 / 12 interactions**. The 2 skipped cases (`evaluation/010-function-registered`, `errors/014-function-literal-args`) rely on a custom `@Upper` hook not exposed by `openui-lang 0.1.1`'s `Runtime`. |
-| **2. C++17 Headless Core** | `openui_juce_core_tests` | **33 / 33 PASS** | Includes 19 official `streaming/`/`actions/`/`state/` fixtures, `SseContentExtractor`, mock local HTTP SSE `LlmStreamClient` E2E, explicit vs anonymous Stable-ID regression tests. Verified with ASan + UBSan. |
-| **3. JUCE Native GUI** | `openui_juce_gui_tests` | **11 / 11 PASS** | Mid-stream Slider pointer reuse & zero spurious reparent/resize, reactive text, live validation, form actions, all 18 built-ins, custom/fallback, deferred removal, reentrant tool effects, teardown safety. |
-| **4. Examples & External Host** | `--self-test` + `external-consumer` | **12 / 12 PASS** | `minimal` (1), `kitchen-sink` (9), `morph` (1; ASan + TSan + UBSan), `external-consumer` (1; separate CMake host with pre-existing JUCE). |
+| **1. Rust C ABI Bridge** | `bridge_tests.rs` | **14 / 14 PASS** | FFI safety, panic boundary, 1-char vs batch, bindings, queries/mutations/wake, streaming patches + rollback, rules |
+| **1. Official OpenUI 1.0 Conformance** | `conformance_bridge.rs` | **57 / 59 PASS** (2 skip, 0 fail) | Runtime/bridge evaluation across all 8 fixture areas + **12 / 12 interactions** (2 skipped `@Upper` custom function fixtures not exposed by `openui-lang 0.1.1`) |
+| **2. C++17 Headless Core** | `openui_juce_core_tests` | **34 / 34 PASS** | 19 official `streaming/`/`actions/`/`state/` fixtures, streaming patch + rollback, mock HTTP SSE E2E (including truncated disconnect & byte cap), explicit vs anonymous Stable-ID tests. Verified with ASan + UBSan. |
+| **3. JUCE Native GUI** | `openui_juce_gui_tests` | **12 / 12 PASS** | Native widget rendering, mid-stream Slider pointer reuse, state-preserving streaming patches + rollback, reactive text, live validation, all 18 built-ins, custom/fallback, deferred removal, reentrant tool effects, teardown safety. |
+| **4. Examples & External Host** | `--self-test` + `external-consumer` | **12 / 12 PASS** | `minimal` (1), `kitchen-sink` (9), `morph` (1 — including **Mid-drag Live LLM Streaming Patch**; ASan + TSan + UBSan), `external-consumer` (1 — independent CMake host with pre-existing JUCE). |
 
 ---
 
