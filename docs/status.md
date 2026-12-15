@@ -10,7 +10,7 @@ Last updated: 2026-12-15 (JST)
   - Rust parser/runtime: `openui-lang = 0.1.1` (`wenod/openui-lang`, MIT + `@openuidev/lang-core` MIT)
   - JUCE: `8.0.6` (fetched via CMake FetchContent; not vendored)
 
-## Spike Verification (~/Downloads/spike)
+## Spike Verification (initial local spike)
 - Rust bridge unit test (`cargo test --locked -j 2`): PASS
 - C++ incremental rebuild (3 runs): 1.928s / 1.617s / 1.629s (avg 1.725s, target <10s); v2 rebuild: 2.65s
 - macOS real audio device run (`mac2.log`):
