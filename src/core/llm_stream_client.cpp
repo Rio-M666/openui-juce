@@ -28,7 +28,12 @@ String requestBody(const LlmConfig& config, const String& prompt) {
     auto& fields = *body.getDynamicObject();
     fields.setProperty("model", config.model);
     fields.setProperty("stream", true);
-    fields.setProperty("temperature", config.temperature);
+    const bool isReasoningModel = config.reasoningEffort.isNotEmpty()
+        || config.model.startsWithIgnoreCase("o1")
+        || config.model.startsWithIgnoreCase("o3")
+        || config.model.startsWithIgnoreCase("o4");
+    if (!isReasoningModel)
+        fields.setProperty("temperature", config.temperature);
     if (config.reasoningEffort.isNotEmpty())
         fields.setProperty("reasoning_effort", config.reasoningEffort);
     fields.setProperty("messages", juce::Array<var>{message("system", config.systemPrompt),
@@ -71,20 +76,40 @@ void SseContentExtractor::reset() {
 String SseContentExtractor::stripFenceDelta(const String& rawDelta) {
     fenceBuffer_ += rawDelta;
     if (!sawFirstLine_) {
-        const auto first = fenceBuffer_.trimStart();
-        if (first.isEmpty() || first == "`" || first == "``")
-            return {};
-        if (first.startsWith("```")) {
-            const auto newline = first.indexOfChar('\n');
-            if (newline < 0)
+        for (;;) {
+            const auto trimmed = fenceBuffer_.trimStart();
+            if (trimmed.isEmpty() || trimmed == "`" || trimmed == "``")
                 return {};
-            const auto language = first.substring(3, newline).trim();
-            if (language.isEmpty() || language.equalsIgnoreCase("openui") || language.equalsIgnoreCase("openui-lang")) {
-                insideFence_ = true;
-                fenceBuffer_ = first.substring(newline + 1);
+            if (trimmed.startsWith("```")) {
+                const auto newline = trimmed.indexOfChar('\n');
+                if (newline < 0)
+                    return {};
+                const auto language = trimmed.substring(3, newline).trim();
+                if (language.isEmpty() || language.equalsIgnoreCase("openui") || language.equalsIgnoreCase("openui-lang")) {
+                    insideFence_ = true;
+                    fenceBuffer_ = trimmed.substring(newline + 1);
+                }
+                sawFirstLine_ = true;
+                break;
             }
+            const auto newline = trimmed.indexOfChar('\n');
+            const auto firstLine = newline >= 0 ? trimmed.substring(0, newline) : trimmed;
+            // Raw OpenUI declarations contain '=' (e.g. `root = Stack(...)` or `$gain = 0.5`).
+            if (firstLine.containsChar('=')) {
+                fenceBuffer_ = trimmed;
+                sawFirstLine_ = true;
+                break;
+            }
+            if (newline < 0) {
+                // Wait for the end of the first line only if it could be prose preamble before ```openui.
+                if (firstLine.length() < 160)
+                    return {};
+                sawFirstLine_ = true;
+                break;
+            }
+            // Drop short non-assignment prose preamble lines (e.g. "Here is the updated UI:\n```openui\n...").
+            fenceBuffer_ = trimmed.substring(newline + 1);
         }
-        sawFirstLine_ = true;
     }
 
     // Only withhold a possible closing delimiter. Backticks within the program
@@ -224,19 +249,48 @@ Use only the following component signatures, in argument order. A ? marks an opt
     return prompt;
 }
 
+struct LlmStreamClient::RequestState {
+    const uint64_t generation;
+    Callbacks callbacks;
+    std::shared_ptr<std::atomic<uint64_t>> activeGeneration;
+    std::mutex chunkMutex;
+    String pendingChunks;
+    std::atomic<bool> flushScheduled {false};
+    std::atomic<bool> cancelled {false};
+
+    RequestState(uint64_t gen, Callbacks cb, std::shared_ptr<std::atomic<uint64_t>> activeGen)
+        : generation(gen), callbacks(std::move(cb)), activeGeneration(std::move(activeGen)) {}
+
+    bool isLive() const noexcept {
+        return !cancelled.load(std::memory_order_acquire)
+            && activeGeneration->load(std::memory_order_acquire) == generation;
+    }
+
+    void flushChunksOnTargetThread() {
+        if (!isLive())
+            return;
+        flushScheduled.store(false, std::memory_order_release);
+        String batch;
+        {
+            const std::lock_guard<std::mutex> lock(chunkMutex);
+            batch = std::move(pendingChunks);
+            pendingChunks.clear();
+        }
+        if (batch.isNotEmpty() && isLive() && callbacks.onChunk)
+            callbacks.onChunk(batch);
+    }
+};
+
 class LlmStreamClient::WorkerThread final : public juce::Thread {
 public:
-    WorkerThread(LlmConfig config, String prompt, Callbacks callbacks,
-                 uint64_t generation,
-                 std::shared_ptr<std::atomic<uint64_t>> activeGeneration,
+    WorkerThread(LlmConfig config, String prompt,
+                 std::shared_ptr<RequestState> state,
                  std::shared_ptr<std::atomic<bool>> streaming)
         : Thread("OpenUI LLM"), config_(std::move(config)), prompt_(std::move(prompt)),
-          callbacks_(std::move(callbacks)), generation_(generation),
-          activeGeneration_(std::move(activeGeneration)), streaming_(std::move(streaming)) {}
+          state_(std::move(state)), streaming_(std::move(streaming)) {}
 
     bool isStale() const noexcept {
-        return threadShouldExit()
-            || activeGeneration_->load(std::memory_order_acquire) != generation_;
+        return threadShouldExit() || !state_->isLive();
     }
 
     void interrupt() {
@@ -248,19 +302,67 @@ public:
 
     void run() override {
         auto error = request();
-        if (activeGeneration_->load(std::memory_order_acquire) == generation_)
+        if (state_->activeGeneration->load(std::memory_order_acquire) == state_->generation)
             streaming_->store(false, std::memory_order_release);
         if (isStale())
             return;
+        auto req = state_;
         if (error.isNotEmpty()) {
-            if (callbacks_.onError)
-                callbacks_.onError(error);
-        } else if (callbacks_.onComplete) {
-            callbacks_.onComplete();
+            if (req->callbacks.dispatch) {
+                req->callbacks.dispatch([req, error] {
+                    if (req->isLive() && req->callbacks.onError)
+                        req->callbacks.onError(error);
+                });
+            } else if (req->callbacks.onError) {
+                req->callbacks.onError(error);
+            }
+        } else {
+            if (req->callbacks.dispatch) {
+                req->callbacks.dispatch([req] {
+                    if (!req->isLive())
+                        return;
+                    req->flushChunksOnTargetThread();
+                    if (req->isLive() && req->callbacks.onComplete)
+                        req->callbacks.onComplete();
+                });
+            } else if (req->callbacks.onComplete) {
+                req->callbacks.onComplete();
+            }
         }
     }
 
 private:
+    void deliverChunk(const String& chunk) {
+        if (chunk.isEmpty() || isStale() || !state_->callbacks.onChunk)
+            return;
+        if (!state_->callbacks.dispatch) {
+            state_->callbacks.onChunk(chunk);
+            return;
+        }
+        auto req = state_;
+        {
+            const std::lock_guard<std::mutex> lock(req->chunkMutex);
+            req->pendingChunks += chunk;
+        }
+        if (!req->flushScheduled.exchange(true, std::memory_order_acq_rel)) {
+            req->callbacks.dispatch([req] { req->flushChunksOnTargetThread(); });
+        }
+    }
+
+    void deliverReasoning(const String& reasoning) {
+        if (reasoning.isEmpty() || isStale() || !state_->callbacks.onReasoning)
+            return;
+        if (!state_->callbacks.dispatch) {
+            state_->callbacks.onReasoning(reasoning);
+            return;
+        }
+        auto req = state_;
+        req->callbacks.dispatch([req, reasoning] {
+            if (req->isLive() && req->callbacks.onReasoning)
+                req->callbacks.onReasoning(reasoning);
+        });
+    }
+
     String request() {
         auto endpoint = config_.baseUrl.trim().trimCharactersAtEnd("/");
         if (!endpoint.endsWith("/chat/completions"))
@@ -317,10 +419,10 @@ private:
             if (totalBytes > maxBytes)
                 return "LLM response exceeded maximum allowed size (" + String(maxBytes) + " bytes)";
             const auto result = size ? extractor.feedBytes(buffer, size) : extractor.finish();
-            if (result.reasoningDelta.isNotEmpty() && callbacks_.onReasoning && !isStale())
-                callbacks_.onReasoning(result.reasoningDelta);
-            if (result.contentDelta.isNotEmpty() && callbacks_.onChunk && !isStale())
-                callbacks_.onChunk(result.contentDelta);
+            if (result.reasoningDelta.isNotEmpty())
+                deliverReasoning(result.reasoningDelta);
+            if (result.contentDelta.isNotEmpty())
+                deliverChunk(result.contentDelta);
             if (result.error.isNotEmpty())
                 return result.error;
             if (result.done) {
@@ -339,9 +441,7 @@ private:
 
     const LlmConfig config_;
     const String prompt_;
-    const Callbacks callbacks_;
-    const uint64_t generation_;
-    std::shared_ptr<std::atomic<uint64_t>> activeGeneration_;
+    std::shared_ptr<RequestState> state_;
     std::shared_ptr<std::atomic<bool>> streaming_;
     std::mutex streamMutex_;
     juce::WebInputStream* activeStream_ = nullptr;
@@ -381,11 +481,14 @@ bool LlmStreamClient::start(const LlmConfig& config, const String& userPrompt, C
     if (worker_) // Cannot join and replace a worker from its own callback.
         return false;
     const uint64_t gen = activeGeneration_->fetch_add(1, std::memory_order_acq_rel) + 1;
-    worker_ = std::make_unique<WorkerThread>(config, userPrompt, std::move(callbacks),
-                                             gen, activeGeneration_, streaming_);
+    auto state = std::make_shared<RequestState>(gen, std::move(callbacks), activeGeneration_);
+    activeRequest_ = state;
+    worker_ = std::make_unique<WorkerThread>(config, userPrompt, std::move(state), streaming_);
     streaming_->store(true, std::memory_order_release);
     if (worker_->startThread())
         return true;
+    activeRequest_->cancelled.store(true, std::memory_order_release);
+    activeRequest_.reset();
     streaming_->store(false, std::memory_order_release);
     worker_.reset();
     return false;
@@ -393,6 +496,10 @@ bool LlmStreamClient::start(const LlmConfig& config, const String& userPrompt, C
 
 void LlmStreamClient::cancel() {
     activeGeneration_->fetch_add(1, std::memory_order_acq_rel);
+    if (activeRequest_) {
+        activeRequest_->cancelled.store(true, std::memory_order_release);
+        activeRequest_.reset();
+    }
     streaming_->store(false, std::memory_order_release);
     pruneRetiredWorkers();
     if (!worker_)

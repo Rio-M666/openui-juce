@@ -3,10 +3,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 #include <array>
-#include <atomic>
 #include <iostream>
-#include <memory>
-#include <mutex>
 #include <stdexcept>
 
 namespace {
@@ -120,20 +117,6 @@ struct Playground final : juce::Component, private juce::Timer {
     openui::RendererComponent renderer;
     const openui::Theme& theme = renderer.theme();
     openui::StreamController stream;
-    struct StreamRequest {
-        const uint64_t generation;
-        std::shared_ptr<std::atomic<Playground*>> liveOwner;
-        std::mutex mutex;
-        String pendingChunks;
-        std::atomic<bool> flushScheduled {false};
-        std::atomic<bool> cancelled {false};
-
-        StreamRequest(uint64_t gen, std::shared_ptr<std::atomic<Playground*>> owner)
-            : generation(gen), liveOwner(std::move(owner)) {}
-    };
-
-    std::shared_ptr<std::atomic<Playground*>> liveSelf = std::make_shared<std::atomic<Playground*>>(this);
-    std::shared_ptr<StreamRequest> activeRequest;
     openui::LlmStreamClient llm;
     juce::ComboBox preset, mode;
     juce::TextButton play{"Play"}, step{"Step"}, reset{"Reset"}, patch{"Apply Patch"}, generate{"Generate (LLM)"};
@@ -142,8 +125,8 @@ struct Playground final : juce::Component, private juce::Timer {
     bool liveLlmMode = false;
     bool llmGotContent = false;
     bool llmPatchMode = false;
+    bool llmPatchActive = false;
     int llmThinkingChunks = 0;
-    uint64_t activeLlmGen = 0;
     int fetches = 0;
     bool patched = false;
 
@@ -191,8 +174,6 @@ struct Playground final : juce::Component, private juce::Timer {
         generate.onClick = [this] {
             if (llm.isStreaming()) {
                 cancelActiveLlm();
-                if (llmPatchMode)
-                    renderer.cancelPatchStream();
                 generate.setButtonText("Generate (LLM)");
                 append(log, "Live LLM stream stopped (previous UI restored).\n");
                 repaint();
@@ -260,19 +241,17 @@ struct Playground final : juce::Component, private juce::Timer {
     }
 
     ~Playground() override {
-        liveSelf->store(nullptr, std::memory_order_release);
         cancelActiveLlm();
         stopTimer();
         setLookAndFeel(nullptr);
     }
 
     void cancelActiveLlm() {
-        ++activeLlmGen;
-        if (activeRequest) {
-            activeRequest->cancelled.store(true, std::memory_order_release);
-            activeRequest.reset();
-        }
         llm.cancel();
+        if (llmPatchActive) {
+            llmPatchActive = false;
+            renderer.cancelPatchStream();
+        }
     }
 
     const Preset& program() const { return presets[preset.getSelectedItemIndex()]; }
@@ -298,33 +277,6 @@ struct Playground final : juce::Component, private juce::Timer {
         stream.loadProgram(program().source);
         stream.setMode(speed().value);
         setPlaying(autoplay);
-    }
-
-    void flushRequestChunks(const std::shared_ptr<StreamRequest>& req) {
-        if (!req || req->cancelled.load(std::memory_order_acquire) || req->generation != activeLlmGen)
-            return;
-        req->flushScheduled.store(false, std::memory_order_release);
-        String batch;
-        {
-            const std::lock_guard<std::mutex> lock(req->mutex);
-            batch = std::move(req->pendingChunks);
-            req->pendingChunks.clear();
-        }
-        if (batch.isEmpty())
-            return;
-        if (!llmGotContent) {
-            llmGotContent = true;
-            if (llmPatchMode)
-                append(source, "\n// Live LLM incremental patch\n");
-            else
-                source.clear();
-        }
-        append(source, batch);
-        if (llmPatchMode)
-            renderer.pushPatchChunk(batch, false);
-        else
-            renderer.pushChunk(batch, false);
-        repaint();
     }
 
     void startLiveLlm() {
@@ -362,86 +314,65 @@ struct Playground final : juce::Component, private juce::Timer {
         append(log, "Live LLM request -> " + config.model + " (" + config.baseUrl + ")\n"
                   + (llmPatchMode ? "Streaming state-preserving incremental patch...\n" : "Waiting for first tokens...\n"));
         generate.setButtonText("Stop LLM");
-        auto req = std::make_shared<StreamRequest>(++activeLlmGen, liveSelf);
-        activeRequest = req;
         const bool started = llm.start(config, userPrompt, {
-            [req](const String& chunk) {
-                if (req->cancelled.load(std::memory_order_acquire))
-                    return;
-                {
-                    const std::lock_guard<std::mutex> lock(req->mutex);
-                    req->pendingChunks += chunk;
-                }
-                if (!req->flushScheduled.exchange(true, std::memory_order_acq_rel)) {
-                    juce::MessageManager::callAsync([req] {
-                        if (auto* self = req->liveOwner->load(std::memory_order_acquire))
-                            self->flushRequestChunks(req);
-                    });
-                }
-            },
-            [req] {
-                if (req->cancelled.load(std::memory_order_acquire))
-                    return;
-                juce::MessageManager::callAsync([req] {
-                    auto* self = req->liveOwner->load(std::memory_order_acquire);
-                    if (self == nullptr || req->cancelled.load(std::memory_order_acquire)
-                        || self->activeLlmGen != req->generation)
-                        return;
-                    self->flushRequestChunks(req);
-                    if (!self->llmGotContent) {
-                        if (self->llmPatchMode)
-                            self->renderer.cancelPatchStream();
-                        append(self->log, "Live LLM finished with no OpenUI content.\n\n");
+            [this](const String& batch) {
+                if (!llmGotContent) {
+                    llmGotContent = true;
+                    if (llmPatchMode) {
+                        llmPatchActive = true;
+                        append(source, "\n// Live LLM incremental patch\n");
                     } else {
-                        const auto finalSnap = self->llmPatchMode
-                            ? self->renderer.pushPatchChunk({}, true)
-                            : self->renderer.pushChunk({}, true);
-                        if (!finalSnap.ok)
-                            append(self->log, "Live LLM output rejected (previous UI restored): " + finalSnap.error + "\n\n");
-                        else if (!finalSnap.problems.empty())
-                            append(self->log, "Live LLM stream finished with " + String(finalSnap.problems.size()) + " warning(s).\n\n");
-                        else
-                            append(self->log, "Live LLM stream complete.\n\n");
+                        source.clear();
                     }
-                    self->activeRequest.reset();
-                    self->generate.setButtonText("Generate (LLM)");
-                    self->repaint();
-                });
+                }
+                append(source, batch);
+                if (llmPatchMode)
+                    renderer.pushPatchChunk(batch, false);
+                else
+                    renderer.pushChunk(batch, false);
+                repaint();
             },
-            [req](const String& err) {
-                if (req->cancelled.load(std::memory_order_acquire))
-                    return;
-                juce::MessageManager::callAsync([req, err] {
-                    auto* self = req->liveOwner->load(std::memory_order_acquire);
-                    if (self == nullptr || req->cancelled.load(std::memory_order_acquire)
-                        || self->activeLlmGen != req->generation)
-                        return;
-                    if (self->llmPatchMode)
-                        self->renderer.cancelPatchStream();
-                    self->activeRequest.reset();
-                    self->generate.setButtonText("Generate (LLM)");
-                    append(self->log, "Live LLM error (previous UI restored): " + err + "\n\n");
-                    self->repaint();
-                });
+            [this] {
+                if (!llmGotContent) {
+                    if (llmPatchActive) {
+                        llmPatchActive = false;
+                        renderer.cancelPatchStream();
+                    }
+                    append(log, "Live LLM finished with no OpenUI content.\n\n");
+                } else {
+                    llmPatchActive = false;
+                    const auto finalSnap = llmPatchMode
+                        ? renderer.pushPatchChunk({}, true)
+                        : renderer.pushChunk({}, true);
+                    if (!finalSnap.ok)
+                        append(log, "Live LLM output rejected (previous UI restored): " + finalSnap.error + "\n\n");
+                    else if (!finalSnap.problems.empty())
+                        append(log, "Live LLM stream finished with " + String(finalSnap.problems.size()) + " warning(s).\n\n");
+                    else
+                        append(log, "Live LLM stream complete.\n\n");
+                }
+                generate.setButtonText("Generate (LLM)");
+                repaint();
             },
-            [req](const String&) {
-                if (req->cancelled.load(std::memory_order_acquire))
+            [this](const String& err) {
+                if (llmPatchActive) {
+                    llmPatchActive = false;
+                    renderer.cancelPatchStream();
+                }
+                generate.setButtonText("Generate (LLM)");
+                append(log, "Live LLM error (previous UI restored): " + err + "\n\n");
+                repaint();
+            },
+            [this](const String&) {
+                if (llmGotContent)
                     return;
-                juce::MessageManager::callAsync([req] {
-                    auto* self = req->liveOwner->load(std::memory_order_acquire);
-                    if (self == nullptr || req->cancelled.load(std::memory_order_acquire)
-                        || self->activeLlmGen != req->generation || self->llmGotContent)
-                        return;
-                    ++self->llmThinkingChunks;
-                    if (self->llmThinkingChunks == 1 || self->llmThinkingChunks % 20 == 0)
-                        self->repaint(self->codeArea);
-                });
-            }
+                ++llmThinkingChunks;
+                if (llmThinkingChunks == 1 || llmThinkingChunks % 20 == 0)
+                    repaint(codeArea);
+            },
+            openui::messageThreadDispatcher()
         });
         if (!started) {
-            req->cancelled.store(true, std::memory_order_release);
-            activeRequest.reset();
-            ++activeLlmGen;
             generate.setButtonText("Generate (LLM)");
             append(log, "Could not start Live LLM worker thread.\n");
         }

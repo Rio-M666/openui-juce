@@ -75,11 +75,20 @@ juce::String buildOpenUiSystemPrompt(const juce::String& librarySpecJson,
  */
 class LlmStreamClient {
 public:
+    using Dispatcher = std::function<void(std::function<void()>)>;
+
     struct Callbacks {
         std::function<void(const juce::String& chunk)> onChunk;
         std::function<void()> onComplete;
         std::function<void(const juce::String& errorMessage)> onError;
         std::function<void(const juce::String& reasoningChunk)> onReasoning;
+        /**
+         * Optional thread marshaler (e.g., `openui::messageThreadDispatcher()`).
+         * When set, `LlmStreamClient` isolates chunks in a per-request buffer,
+         * coalesces rapid SSE bursts onto the target thread, and suppresses all
+         * stale callbacks immediately on `cancel()` or restart.
+         */
+        Dispatcher dispatch;
     };
 
     LlmStreamClient();
@@ -94,8 +103,8 @@ public:
                Callbacks callbacks);
 
     /**
-     * Cancel any active stream, invalidate its generation token immediately, and
-     * avoid stalling the calling (UI) thread if a remote socket is slow to abort.
+     * Cancel any active stream, invalidate its per-request state and generation
+     * token immediately, and avoid stalling the calling thread if a socket is slow.
      */
     void cancel();
 
@@ -105,11 +114,13 @@ public:
     bool isStreaming() const noexcept { return streaming_->load(std::memory_order_acquire); }
 
 private:
+    struct RequestState;
     class WorkerThread;
     void pruneRetiredWorkers();
 
     std::unique_ptr<WorkerThread> worker_;
     std::vector<std::unique_ptr<WorkerThread>> retiredWorkers_;
+    std::shared_ptr<RequestState> activeRequest_;
     std::shared_ptr<std::atomic<uint64_t>> activeGeneration_;
     std::shared_ptr<std::atomic<bool>> streaming_;
 };

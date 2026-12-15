@@ -12,6 +12,15 @@ impl Session {
             Ok(effects) => (effects, None),
             Err(e) => (vec![], Some(e)),
         };
+        self.snapshot_with(effects, error, start)
+    }
+
+    pub fn snapshot_with(
+        &mut self,
+        effects: Vec<Effect>,
+        error: Option<String>,
+        start: Instant,
+    ) -> Json {
         self.track_mutations(&effects);
 
         // Rebuild in tree order, even for reads and error responses. A plan

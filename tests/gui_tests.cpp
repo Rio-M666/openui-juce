@@ -496,11 +496,16 @@ g = Slider("gain", "Gain", $gain, 0, 1, 0.01)
     CHECK(std::abs(page.control<juce::Slider>("t").getValue() - 0.60) < 1e-6);
     CHECK(r.currentSource().contains("t = Slider"));
 
-    // Start another patch stream and cancel mid-flight; existing widgets and user state survive intact.
-    success(r.pushPatchChunk("c = Text(\"Temp\")\nroot = Stack([g, t, c])\n", false));
+    // Start patch A, interrupt mid-stream via cancelPatchStream(), then start patch B:
+    // verifies zero patch_buf residue from A leaks into B.
+    success(r.pushPatchChunk("c = Text(\"TempA\")\nroot = Stack([g, t, c])\n", false));
     CHECK(r.findAdapterById("stmt:c") != nullptr);
     success(r.cancelPatchStream());
     CHECK(r.findAdapterById("stmt:c") == nullptr);
+    CHECK(&page.control<juce::Slider>("g") == sliderBefore && std::abs(sliderBefore->getValue() - 0.75) < 1e-6);
+
+    success(r.pushPatchChunk("d = Text(\"CleanB\")\nroot = Stack([g, t, d])\n", true));
+    CHECK(r.findAdapterById("stmt:c") == nullptr && r.findAdapterById("stmt:d") != nullptr);
     CHECK(&page.control<juce::Slider>("g") == sliderBefore && std::abs(sliderBefore->getValue() - 0.75) < 1e-6);
 }
 

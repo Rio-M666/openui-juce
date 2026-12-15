@@ -187,7 +187,16 @@ pub unsafe extern "C" fn openui_session_push_patch(
     len: usize,
     is_final: bool,
 ) -> Output {
-    call(handle, |s| s.push_patch(text(chunk, len)?, is_final))
+    with_session(handle, |s| {
+        let start = Instant::now();
+        match text(chunk, len) {
+            Ok(input) => {
+                let (effects, error) = s.push_patch(input, is_final);
+                s.snapshot_with(effects, error, start)
+            }
+            Err(err) => s.snapshot(Err(err), start),
+        }
+    })
 }
 
 #[no_mangle]

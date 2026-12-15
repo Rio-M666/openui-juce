@@ -885,6 +885,16 @@ void sseExtractorAndPrompt() {
     const auto expected = String("root = Stack([t])\nt = Text(\"") + String::fromUTF8("\xE9\x9F\xB3\xE6\xA5\xBD") + "\")\n";
     CHECK(collected == expected);
 
+    // Preamble prose before a markdown fence is stripped cleanly.
+    extractor.reset();
+    const std::string preambleSse =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Sure! Here is your updated UI:\\n```openui\\n\"}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"root = Stack([a])\\na = Text(\\\"ok\\\")\\n```\\n\"}}]}\n\n"
+        "data: [DONE]\n\n";
+    const auto preRes = extractor.feedBytes(preambleSse.data(), preambleSse.size());
+    CHECK(preRes.done && preRes.error.isEmpty());
+    CHECK(preRes.contentDelta == "root = Stack([a])\na = Text(\"ok\")\n");
+
     // Error payload extraction.
     extractor.reset();
     const std::string errLine = "data: {\"error\":{\"message\":\"rate limit exceeded\"}}\n";
@@ -914,6 +924,7 @@ void llmStreamEndToEndMock() {
 
     std::atomic<bool> stopServer{false};
     std::atomic<int> requestCount{0};
+    std::atomic<bool> reasoningOmittedTemp{false};
     std::thread server([&] {
         while (!stopServer.load() && requestCount.load() < 7) {
             if (listener.waitUntilReady(true, 100) <= 0)
@@ -921,9 +932,34 @@ void llmStreamEndToEndMock() {
             std::unique_ptr<juce::StreamingSocket> client(listener.waitForNextConnection());
             if (!client)
                 continue;
+            std::string reqBytes;
             char reqBuf[4096];
-            if (client->waitUntilReady(true, 1000) > 0)
-                client->read(reqBuf, sizeof(reqBuf), false);
+            int contentLength = -1;
+            size_t headerEnd = std::string::npos;
+            const auto readDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+            while (std::chrono::steady_clock::now() < readDeadline) {
+                if (client->waitUntilReady(true, 50) <= 0)
+                    break;
+                const int got = client->read(reqBuf, sizeof(reqBuf), false);
+                if (got <= 0)
+                    break;
+                reqBytes.append(reqBuf, static_cast<size_t>(got));
+                if (headerEnd == std::string::npos) {
+                    const auto pos = reqBytes.find("\r\n\r\n");
+                    if (pos != std::string::npos) {
+                        headerEnd = pos + 4;
+                        const auto hdr = String::fromUTF8(reqBytes.data(), static_cast<int>(pos));
+                        for (const auto& line : juce::StringArray::fromLines(hdr)) {
+                            if (line.startsWithIgnoreCase("Content-Length:"))
+                                contentLength = line.fromFirstOccurrenceOf(":", false, false).trim().getIntValue();
+                        }
+                    }
+                }
+                if (headerEnd != std::string::npos && contentLength >= 0
+                    && reqBytes.size() >= headerEnd + static_cast<size_t>(contentLength))
+                    break;
+            }
+            const String reqText = String::fromUTF8(reqBytes.data(), static_cast<int>(reqBytes.size()));
             const int n = ++requestCount;
             if (n == 1) {
                 const std::string hdr =
@@ -979,24 +1015,32 @@ void llmStreamEndToEndMock() {
                     "Content-Type: text/event-stream\r\n"
                     "Connection: close\r\n\r\n";
                 client->write(hdr.data(), static_cast<int>(hdr.size()));
-                const char* ev1 = "data: {\"choices\":[{\"delta\":{\"content\":\"STALE_A\"}}]}\n\n";
+                const char* ev1 = "data: {\"choices\":[{\"delta\":{\"content\":\"a = \\\"STALE_A\\\"\\n\"}}]}\n\n";
                 client->write(ev1, static_cast<int>(std::strlen(ev1)));
-                for (int i = 0; i < 20 && !stopServer.load(); ++i)
+                for (int i = 0; i < 30 && !stopServer.load(); ++i)
                     std::this_thread::sleep_for(std::chrono::milliseconds(15));
-                const char* ev2 = "data: {\"choices\":[{\"delta\":{\"content\":\"STALE_LATE\"}}]}\n\n";
+                const char* ev2 = "data: {\"choices\":[{\"delta\":{\"content\":\"b = \\\"STALE_LATE\\\"\\n\"}}]}\n\n";
                 client->write(ev2, static_cast<int>(std::strlen(ev2)));
             } else {
+                if (reqText.contains("\"reasoning_effort\"") && !reqText.contains("\"temperature\""))
+                    reasoningOmittedTemp.store(true);
                 const std::string freshResp =
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
                     "Connection: close\r\n\r\n"
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"FRESH_B\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"b = \\\"FRESH_B\\\"\\n\"},\"finish_reason\":\"stop\"}]}\n\n"
                     "data: [DONE]\n\n";
                 client->write(freshResp.data(), static_cast<int>(freshResp.size()));
             }
             client->close();
         }
     });
+    const juce::ScopeGuard joinServer { [&] {
+        stopServer.store(true);
+        listener.close();
+        if (server.joinable())
+            server.join();
+    } };
 
     const auto spec = R"({
       "id":"mock","version":"1.0.0","root":"Stack",
@@ -1124,40 +1168,63 @@ void llmStreamEndToEndMock() {
         std::atomic<bool> doneB{false};
         String receivedB;
         std::mutex bMu;
+        std::mutex qMu;
+        std::vector<std::function<void()>> queued;
+        auto enqueue = [&](std::function<void()> fn) {
+            const std::lock_guard<std::mutex> lock(qMu);
+            queued.push_back(std::move(fn));
+        };
+        auto drain = [&] {
+            std::vector<std::function<void()>> tasks;
+            {
+                const std::lock_guard<std::mutex> lock(qMu);
+                tasks.swap(queued);
+            }
+            for (auto& fn : tasks)
+                fn();
+        };
         CHECK(client.start(cfg, "slowA", {
             [&](const String& c) {
                 if (c.contains("STALE_A")) sawFirstA.store(true);
                 if (c.contains("STALE_LATE")) staleAfterCancel.store(true);
             },
             nullptr,
-            nullptr
+            nullptr,
+            nullptr,
+            enqueue
         }));
         const auto waitA = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (!sawFirstA.load() && std::chrono::steady_clock::now() < waitA)
+        while (!sawFirstA.load() && std::chrono::steady_clock::now() < waitA) {
+            drain();
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         CHECK(sawFirstA.load());
 
-        // Immediately supersede slowA with freshB.
-        CHECK(client.start(cfg, "freshB", {
+        // Immediately supersede slowA with freshB; any stale queued tasks from A are dropped by LlmStreamClient.
+        LlmConfig cfgB = cfg;
+        cfgB.reasoningEffort = "low"; // Verifies reasoning_effort request omits temperature without failing.
+        CHECK(client.start(cfgB, "freshB", {
             [&](const String& c) {
                 const std::lock_guard<std::mutex> lock(bMu);
                 receivedB += c;
             },
             [&] { doneB.store(true); },
-            [&](const String& msg) { err = msg; doneB.store(true); }
+            [&](const String& msg) { err = msg; doneB.store(true); },
+            nullptr,
+            enqueue
         }));
         const auto waitB = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!doneB.load() && std::chrono::steady_clock::now() < waitB)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        while (!doneB.load() && std::chrono::steady_clock::now() < waitB) {
+            drain();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        drain();
         client.cancel();
         CHECK(doneB.load());
         CHECK(!staleAfterCancel.load());
-        CHECK(receivedB == "FRESH_B");
+        CHECK(receivedB == "b = \"FRESH_B\"\n");
+        CHECK(reasoningOmittedTemp.load());
     }
-
-    stopServer.store(true);
-    listener.close();
-    server.join();
 }
 
 void stableIdVsAnonymousPrepend() {
