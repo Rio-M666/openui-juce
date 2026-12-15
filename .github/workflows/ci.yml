@@ -19,7 +19,7 @@ jobs:
       matrix:
         include:
           - name: macOS arm64 (Release)
-            os: macos-14
+            os: macos-latest
             linux: false
           - name: Ubuntu Linux (Release)
             os: ubuntu-latest
@@ -73,8 +73,8 @@ jobs:
 
       - name: Configure & Build openui-juce (Release)
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --parallel 2
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENUI_JUCE_CARGO_JOBS=4
+          cmake --build build --parallel
 
       - name: Run C++ Core & JUCE GUI tests + Example self-tests
         run: |
@@ -93,8 +93,9 @@ jobs:
       - name: Verify third-party external CMake host integration
         run: |
           cmake -S examples/external-consumer -B build-external -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DFETCHCONTENT_SOURCE_DIR_JUCE="$PWD/build/_deps/juce-src"
-          cmake --build build-external --parallel 2
+            -DFETCHCONTENT_SOURCE_DIR_JUCE="$PWD/build/_deps/juce-src" \
+            -DOPENUI_JUCE_PREBUILT_BRIDGE="$PWD/build/cargo-target/release/libopenui_juce_bridge.a"
+          cmake --build build-external --parallel
           if [ "${{ matrix.linux }}" = "true" ]; then
             xvfb-run -a ./build-external/external_host_app
           else
