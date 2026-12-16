@@ -677,13 +677,22 @@ describe = Button("Describe Patch", @ToAssistant("Gain " + $gain + " / Tone " + 
 )oui"
 };
 
+struct FocusEditor : juce::TextEditor {
+    void mouseDown(const juce::MouseEvent& e) override {
+        if (!hasKeyboardFocus(true))
+            grabKeyboardFocus();
+        juce::TextEditor::mouseDown(e);
+    }
+};
+
 struct Morph final : juce::Component, private juce::Timer {
     AudioOutput audio;
     openui::RendererComponent renderer;
     const openui::Theme& theme = renderer.theme();
     openui::LlmStreamClient llm;
     juce::TextButton step {"Stream Next"}, automatic {"Auto Stream"}, replay {"Replay"}, mute {"Mute"}, generate {"Generate (LLM)"};
-    juce::TextEditor promptInput, source;
+    FocusEditor promptInput;
+    juce::TextEditor source;
     Bounds top, llmBar, code, telemetry;
     juce::Component::SafePointer<juce::Component> initialGain;
     openui::RenderMetrics lastPush;
@@ -692,6 +701,7 @@ struct Morph final : juce::Component, private juce::Timer {
     bool llmGotContent = false;
     bool llmPatchActive = false;
     int llmThinkingChunks = 0;
+    int baselineXRuns = -1;
     size_t stage = 0;
     double due = 0;
 
@@ -833,8 +843,20 @@ struct Morph final : juce::Component, private juce::Timer {
             "(never pass CSS/Tailwind class strings or extra arguments). Output ONLY the OpenUI Lang statements to add or update "
             "(incremental patch). PRESERVE existing statement names (root, header, monitors, scope, meter, rack, controls, gainKnob, "
             "toneKnob, subKnob, delayKnob, fxCard) when modifying containers so live widgets and active user drags are never destroyed. "
+            "CRITICAL: Every identifier you reference in controls = Row([...]) or any container MUST be explicitly defined—either already "
+            "defined in the live program below OR newly defined in your output (never leave unresolved references!). "
+            "Keep the UI compact (no long explanatory Text blocks) so WaveformScope, LevelMeter, all Knobs, Toggle, and preset Buttons "
+            "fit cleanly in a single desktop window without vertical clipping. "
             "Use Knob (0..1 range) or Slider bound to $vars for audio parameters (gain, tone, sub, delay/ambience, drive/warmth), "
             "Toggle for analog warmth, and Button with @Set(...) for presets. Choose sensible values matching the user's request.";
+        const auto& snapBefore = renderer.lastSnapshot();
+        if (!snapBefore.unresolved.empty()) {
+            juce::StringArray missing;
+            for (const auto& u : snapBefore.unresolved)
+                missing.add(u);
+            domain << "\nNOTE: These forward references are NOT yet defined in the current partial program and MUST be defined if referenced: "
+                   << missing.joinIntoString(", ");
+        }
         if (existingSource.isNotEmpty())
             domain << "\nCurrent live OpenUI Lang program:\n" << existingSource;
         config.systemPrompt = openui::buildOpenUiSystemPrompt(librarySpec(), domain);
@@ -867,6 +889,11 @@ struct Morph final : juce::Component, private juce::Timer {
                     lastPush = renderer.lastMetrics();
                     if (!finalSnap.ok) {
                         hostMessage = "Live LLM patch rejected (previous UI restored): " + finalSnap.error;
+                    } else if (!finalSnap.unresolved.empty()) {
+                        juce::StringArray missing;
+                        for (const auto& u : finalSnap.unresolved)
+                            missing.add(u);
+                        hostMessage = "Live LLM warning — missing definitions: " + missing.joinIntoString(", ");
                     } else if (!finalSnap.problems.empty()) {
                         hostMessage = "Live LLM patch applied with " + String(finalSnap.problems.size())
                                     + " warning(s): " + finalSnap.problems.front().message;
@@ -954,6 +981,8 @@ struct Morph final : juce::Component, private juce::Timer {
     }
 
     void timerCallback() override {
+        if (audio.manager && baselineXRuns < 0 && audio.synth.blocks.load(std::memory_order_relaxed) >= 16)
+            baselineXRuns = audio.manager->getXRunCount();
         if (due && juce::Time::getMillisecondCounterHiRes() >= due)
             pushNext();
         repaint(telemetry);
@@ -1043,10 +1072,22 @@ struct Morph final : juce::Component, private juce::Timer {
         metric(28, "reused / created / totalNodes", String(lastPush.reused) + " / " +
                String(lastPush.created) + " / " + String(lastPush.totalNodes), theme.textPrimary);
         metric(19, "audio blocks", String(juce::int64(audio.synth.blocks.load())), theme.textPrimary);
-        metric(12, audio.manager ? "xruns" : "xruns (sim)",
-               audio.manager ? String(audio.manager->getXRunCount()) : String(juce::int64(audio.missedDeadlines.load())),
-               theme.textPrimary);
-        metric(22, "Gain", sameGain() ? "same_ptr=YES" : "same_ptr=NO", sameGain() ? theme.accent : theme.danger);
+        const int liveXRuns = audio.manager
+            ? std::max(0, audio.manager->getXRunCount() - std::max(0, baselineXRuns))
+            : int(audio.missedDeadlines.load());
+        metric(14, audio.manager ? "xruns (live)" : "xruns (sim)",
+               String(liveXRuns),
+               liveXRuns == 0 ? theme.accent : theme.warning);
+        auto gainCell = stats.removeFromLeft((getWidth() - 44) * 20 / 100);
+        text(g, gainCell.removeFromTop(20), "Gain continuity", theme.textMuted, 13, juce::Justification::centredLeft, true);
+        const bool same = sameGain();
+        const auto pillColour = same ? theme.accent : theme.danger;
+        auto pill = gainCell.reduced(0, 1);
+        g.setColour(pillColour.withAlpha(0.16f));
+        g.fillRoundedRectangle(pill.toFloat(), 5.0f);
+        g.setColour(pillColour.withAlpha(0.55f));
+        g.drawRoundedRectangle(pill.toFloat().reduced(0.5f), 5.0f, 1.0f);
+        text(g, pill.reduced(8, 0), same ? "same_ptr=YES" : "same_ptr=NO", pillColour, 15.5f, juce::Justification::centred, true);
     }
 };
 

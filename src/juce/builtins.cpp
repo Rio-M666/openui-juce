@@ -475,6 +475,7 @@ public:
             const auto text = editor_.getText();
             if (text == lastText_)
                 return;
+            touched_ = true;
             lastText_ = text;
             validate(text);
             commit(text);
@@ -496,6 +497,14 @@ private:
     int editorHeight() const { return editor_.isMultiLine() ? 88 : 34; }
 
     void validate(const String& text) {
+        // Don't flash required-field errors on untouched empty inputs before the user interacts.
+        if (!touched_ && text.isEmpty()) {
+            error_.setText({}, juce::dontSendNotification);
+            error_.setVisible(false);
+            editor_.setColour(juce::TextEditor::outlineColourId, theme_.border);
+            editor_.setColour(juce::TextEditor::focusedOutlineColourId, theme_.accent);
+            return;
+        }
         const auto result = rules_.getDynamicObject() ? Session::validateRules(text, rules_) : ValidationResult{};
         error_.setText(result.error, juce::dontSendNotification);
         error_.setVisible(!result.valid);
@@ -531,6 +540,7 @@ private:
     juce::Label error_;
     String lastText_;
     var rules_;
+    bool touched_ = false;
 };
 
 class Slider final : public Control {

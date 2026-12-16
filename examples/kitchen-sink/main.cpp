@@ -112,6 +112,14 @@ var listTickets(const String& status, int revision) {
     return result;
 }
 
+struct FocusEditor : juce::TextEditor {
+    void mouseDown(const juce::MouseEvent& e) override {
+        if (!hasKeyboardFocus(true))
+            grabKeyboardFocus();
+        juce::TextEditor::mouseDown(e);
+    }
+};
+
 struct Playground final : juce::Component, private juce::Timer {
     juce::LookAndFeel_V4 look;
     openui::RendererComponent renderer;
@@ -120,7 +128,8 @@ struct Playground final : juce::Component, private juce::Timer {
     openui::LlmStreamClient llm;
     juce::ComboBox preset, mode;
     juce::TextButton play{"Play"}, step{"Step"}, reset{"Reset"}, patch{"Apply Patch"}, generate{"Generate (LLM)"};
-    juce::TextEditor promptInput, source, log;
+    FocusEditor promptInput;
+    juce::TextEditor source, log;
     Bounds llmBar, codeArea, metricsArea, logArea, previewArea;
     bool liveLlmMode = false;
     bool llmGotContent = false;
@@ -346,7 +355,12 @@ struct Playground final : juce::Component, private juce::Timer {
                         : renderer.pushChunk({}, true);
                     if (!finalSnap.ok)
                         append(log, "Live LLM output rejected (previous UI restored): " + finalSnap.error + "\n\n");
-                    else if (!finalSnap.problems.empty())
+                    else if (!finalSnap.unresolved.empty()) {
+                        juce::StringArray missing;
+                        for (const auto& u : finalSnap.unresolved)
+                            missing.add(u);
+                        append(log, "Live LLM warning — unresolved reference(s): " + missing.joinIntoString(", ") + "\n\n");
+                    } else if (!finalSnap.problems.empty())
                         append(log, "Live LLM stream finished with " + String(finalSnap.problems.size()) + " warning(s).\n\n");
                     else
                         append(log, "Live LLM stream complete.\n\n");
@@ -503,8 +517,12 @@ struct Playground final : juce::Component, private juce::Timer {
                    juce::roundToInt((codeArea.getWidth() - 2) * stream.progress()), 2);
         panel(metricsArea, "Render metrics");
         panel(logArea, "Host events & tools");
-        panel(previewArea, "Native preview", patched ? "Patch applied" : stream.isFinished() ? "Complete"
-                                                : stream.isPaused() ? "Paused" : "Streaming");
+        panel(previewArea, "Native preview",
+              liveLlmMode && llm.isStreaming()
+                  ? (llmGotContent ? "Live LLM streaming" : "Live LLM thinking...")
+                  : patched ? "Patch applied"
+                  : stream.isFinished() ? "Complete"
+                  : stream.isPaused() ? "Paused" : "Streaming");
         paintMetrics(g);
     }
 
