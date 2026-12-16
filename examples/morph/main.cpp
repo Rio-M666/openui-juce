@@ -221,10 +221,10 @@ void text(juce::Graphics& g, Bounds area, const String& value, juce::Colour colo
 }
 
 int panelHeight(const juce::Component& control) {
-    // 見出し、カードの余白、プリセットに 280px を残し、残りを上下の Row で等分する。
+    // 見出し、カードの余白、プリセットに 290px を残し、残りを上下の Row で等分する。
     if (auto* view = control.findParentComponentOfClass<openui::RendererComponent>())
-        return std::clamp((view->getHeight() - 280) / 2, 114, 168);
-    return 168;
+        return std::clamp((view->getHeight() - 290) / 2, 108, 162);
+    return 162;
 }
 
 bool matchesAny(const String& haystack, std::initializer_list<const char*> needles) {
@@ -685,12 +685,25 @@ struct FocusEditor : juce::TextEditor {
     }
 };
 
+struct PromptPreset {
+    const char* label;
+    const char* prompt;
+};
+
+constexpr PromptPreset morphPrompts[] {
+    {"Dreamy Pad",  "Create a dreamy ambient pad controller with warm tone, sub, and ambience controls"},
+    {"Deep Sub",    "Build a deep warm sub-bass synth with analog warmth, sub, and punchy presets"},
+    {"Bright Lead", "Create a bright shimmering lead synth with crisp tone, delay, and 3 presets"},
+    {"Compact",     "Simplify the rack to a compact Gain, Tone, and Analog Warmth layout"}
+};
+
 struct Morph final : juce::Component, private juce::Timer {
     AudioOutput audio;
     openui::RendererComponent renderer;
     const openui::Theme& theme = renderer.theme();
     openui::LlmStreamClient llm;
     juce::TextButton step {"Stream Next"}, automatic {"Auto Stream"}, replay {"Replay"}, mute {"Mute"}, generate {"Generate (LLM)"};
+    std::array<juce::TextButton, std::size(morphPrompts)> promptChips;
     FocusEditor promptInput;
     juce::TextEditor source;
     Bounds top, llmBar, code, telemetry;
@@ -717,6 +730,18 @@ struct Morph final : juce::Component, private juce::Timer {
             button->setColour(juce::ComboBox::outlineColourId, theme.border);
         }
         generate.setColour(juce::TextButton::textColourOffId, theme.accent);
+        for (size_t i = 0; i < promptChips.size(); ++i) {
+            auto& chip = promptChips[i];
+            chip.setButtonText(morphPrompts[i].label);
+            chip.setColour(juce::TextButton::buttonColourId, theme.background);
+            chip.setColour(juce::TextButton::textColourOffId, theme.textMuted);
+            chip.setColour(juce::ComboBox::outlineColourId, theme.border);
+            chip.onClick = [this, i] {
+                promptInput.setText(morphPrompts[i].prompt, false);
+                promptInput.grabKeyboardFocus();
+            };
+            addAndMakeVisible(chip);
+        }
         addAndMakeVisible(promptInput);
         promptInput.setFont(juce::FontOptions(14.0f));
         promptInput.setColour(juce::TextEditor::backgroundColourId, theme.background);
@@ -997,12 +1022,20 @@ struct Morph final : juce::Component, private juce::Timer {
             button->setBounds(controls.removeFromRight(button == &mute || button == &replay ? 82 : 116));
             controls.removeFromRight(9);
         }
-        llmBar = area.removeFromTop(compact ? 42 : 46);
-        auto promptRow = llmBar.reduced(22, 6);
+        llmBar = area.removeFromTop(compact ? 68 : 74);
+        auto llmInner = llmBar.reduced(22, 6);
+        auto promptRow = llmInner.removeFromTop(compact ? 30 : 32);
         generate.setBounds(promptRow.removeFromRight(138));
         promptRow.removeFromRight(10);
         promptRow.removeFromLeft(78);
         promptInput.setBounds(promptRow);
+        llmInner.removeFromTop(5);
+        auto chipRow = llmInner.withTrimmedLeft(78);
+        for (auto& chip : promptChips) {
+            const int w = juce::jlimit(76, 112, chip.getButtonText().length() * 8 + 22);
+            chip.setBounds(chipRow.removeFromLeft(w).withHeight(22));
+            chipRow.removeFromLeft(6);
+        }
         telemetry = area.removeFromBottom(compact ? 56 : 64);
         area.reduce(22, compact ? 8 : 16);
         code = area.removeFromLeft(juce::roundToInt((area.getWidth() - 22) * 0.32));
@@ -1021,7 +1054,8 @@ struct Morph final : juce::Component, private juce::Timer {
         g.drawHorizontalLine(top.getBottom() - 1, 0, float(getWidth()));
         g.drawHorizontalLine(llmBar.getBottom() - 1, 0, float(getWidth()));
         g.drawHorizontalLine(telemetry.getY(), 0, float(getWidth()));
-        text(g, llmBar.reduced(22, 0).removeFromLeft(74), "LIVE LLM", theme.accent, 13, juce::Justification::centredLeft, true);
+        text(g, llmBar.reduced(22, 6).removeFromTop(32).removeFromLeft(74), "LIVE LLM", theme.accent, 13, juce::Justification::centredLeft, true);
+        text(g, llmBar.reduced(22, 6).removeFromBottom(24).removeFromLeft(74), "PROMPTS", theme.textMuted, 11.5f, juce::Justification::centredLeft, true);
         g.drawRoundedRectangle(code.toFloat().reduced(0.5f), theme.cornerRadius, 1);
         g.drawHorizontalLine(code.getY() + 42, float(code.getX()), float(code.getRight()));
         g.drawHorizontalLine(code.getBottom() - 70, float(code.getX()), float(code.getRight()));

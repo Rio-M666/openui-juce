@@ -120,6 +120,17 @@ struct FocusEditor : juce::TextEditor {
     }
 };
 
+struct PromptPreset {
+    const char* label;
+    const char* prompt;
+};
+
+constexpr PromptPreset kitchenPrompts[] {
+    {"Bug Triage",        "Build a quick bug triage form with priority select, severity slider, and submit button"},
+    {"Release Checklist", "Build a release readiness checklist form with severity selector, target score slider, and summary table"},
+    {"Pricing Estimator", "Build an interactive SaaS seat pricing calculator with plan select, seats slider, annual toggle, and live cost metrics"}
+};
+
 struct Playground final : juce::Component, private juce::Timer {
     juce::LookAndFeel_V4 look;
     openui::RendererComponent renderer;
@@ -128,6 +139,7 @@ struct Playground final : juce::Component, private juce::Timer {
     openui::LlmStreamClient llm;
     juce::ComboBox preset, mode;
     juce::TextButton play{"Play"}, step{"Step"}, reset{"Reset"}, patch{"Apply Patch"}, generate{"Generate (LLM)"};
+    std::array<juce::TextButton, std::size(kitchenPrompts)> promptChips;
     FocusEditor promptInput;
     juce::TextEditor source, log;
     Bounds llmBar, codeArea, metricsArea, logArea, previewArea;
@@ -171,6 +183,17 @@ struct Playground final : juce::Component, private juce::Timer {
             addAndMakeVisible(button);
         generate.setColour(juce::TextButton::buttonColourId, theme.surfaceRaised);
         generate.setColour(juce::TextButton::textColourOffId, theme.accent);
+        for (size_t i = 0; i < promptChips.size(); ++i) {
+            auto& chip = promptChips[i];
+            chip.setButtonText(kitchenPrompts[i].label);
+            chip.setColour(juce::TextButton::buttonColourId, theme.surface);
+            chip.setColour(juce::TextButton::textColourOffId, theme.textMuted);
+            chip.onClick = [this, i] {
+                promptInput.setText(kitchenPrompts[i].prompt, false);
+                promptInput.grabKeyboardFocus();
+            };
+            addAndMakeVisible(chip);
+        }
         addAndMakeVisible(promptInput);
         promptInput.setFont(juce::FontOptions(14.0f));
         promptInput.setColour(juce::TextEditor::backgroundColourId, theme.background);
@@ -448,13 +471,21 @@ struct Playground final : juce::Component, private juce::Timer {
         controls.removeFromLeft(66);
         mode.setBounds(controls.removeFromLeft(124));
 
-        area.removeFromTop(10);
-        llmBar = area.removeFromTop(34);
-        auto promptRow = llmBar;
+        area.removeFromTop(8);
+        llmBar = area.removeFromTop(60);
+        auto llmInner = llmBar;
+        auto promptRow = llmInner.removeFromTop(32);
         generate.setBounds(promptRow.removeFromRight(138));
         promptRow.removeFromRight(8);
         promptRow.removeFromLeft(74);
         promptInput.setBounds(promptRow);
+        llmInner.removeFromTop(5);
+        auto chipRow = llmInner.withTrimmedLeft(74);
+        for (auto& chip : promptChips) {
+            const int w = juce::jlimit(96, 152, chip.getButtonText().length() * 8 + 20);
+            chip.setBounds(chipRow.removeFromLeft(w).withHeight(22));
+            chipRow.removeFromLeft(6);
+        }
 
         area.removeFromTop(12);
         auto left = area.removeFromLeft(juce::roundToInt((area.getWidth() - 16) * 0.4f));
@@ -488,7 +519,10 @@ struct Playground final : juce::Component, private juce::Timer {
             g.drawText(box->getName(), box->getX() - 52, box->getY(), 52, box->getHeight(), juce::Justification::centredLeft);
         g.setFont(juce::FontOptions(13.5f, juce::Font::bold));
         g.setColour(theme.accent);
-        g.drawText("Live LLM", llmBar.getX(), llmBar.getY(), 70, llmBar.getHeight(), juce::Justification::centredLeft);
+        g.drawText("Live LLM", llmBar.getX(), llmBar.getY(), 70, 32, juce::Justification::centredLeft);
+        g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
+        g.setColour(theme.textMuted);
+        g.drawText("Prompts", llmBar.getX(), llmBar.getY() + 37, 70, 22, juce::Justification::centredLeft);
 
         const auto panel = [&](Bounds bounds, const String& name, const String& detail = {}) {
             const auto rect = bounds.toFloat().reduced(0.5f);
