@@ -8,13 +8,11 @@
 
 ## AI-generated native interfaces that evolve while you're using them.
 
-An OpenUI renderer for **JUCE**. No WebView. No interrupted audio. No lost interaction during incremental updates.
-
-> *"The interface changes. The music never stops."*
+An OpenUI renderer for **JUCE** that uses native widgets without a WebView. In the measured CoreAudio run, Morph kept the Gain drag active as Tone appeared and recorded **0 xruns**.
 
 ![OpenUI for JUCE Morph live streaming demo — real native JUCE offscreen frames](docs/assets/morph-demo.gif)
 
-*Real native JUCE frames rendered by `examples/morph`: while actively dragging the **Gain** rotary knob and synthesizing live audio, OpenUI Lang streams **Tone**, **Sub**, **Delay**, **Analog Warmth**, and `@Set` presets into the rack without breaking pointer identity, drag continuity, or audio callbacks.*
+*Native JUCE frames from `examples/morph` show **Tone**, **Sub**, **Delay**, **Analog Warmth**, and `@Set` presets appearing while the user drags **Gain**.*
 
 ---
 
@@ -24,11 +22,11 @@ Most generative UI stops at the browser. Real-time desktop and audio software in
 
 Using the MIT-licensed [`openui-lang`](https://github.com/wenod/openui-lang) Rust parser/runtime for OpenUI Lang evaluation, **`openui-juce`'s own engineering contribution** is the native real-time rendering and streaming lifecycle layer on top:
 
-1. **State-Preserving Live LLM Streaming Patches (`pushPatchChunk` / `cancelPatchStream`)**: Feeds the live program (`currentSource()`) back into follow-up LLM prompts and merges complete streamed lines onto the active session in place—preserving surviving widget pointers (`same_ptr=YES`), active drags, user edits, and audio callbacks whenever stable IDs and types remain in the tree, and restoring the pre-patch program source on cancel, truncation (`finish_reason=length`), or network error.
-2. **Stable-ID Tree Reconciler (`openui::Reconciler`)**: UI-framework-independent C++17 diffing by `(stable_id, type)` with bottom-up teardown, type replacement, deterministic duplicate-ID disambiguation, and zero spurious reparent/resize calls.
-3. **Hardened Rust ↔ C++17 C ABI Bridge (`bridge_c.h`)**: Panic-safe (`catch_unwind`) FFI preserving statement IDs, streaming `partial` flags, `$binding` values, indexed `Action` plans, validation rules, and `Effect` streams (`Event` / `Fetch` / `Wake` / `Redraw`).
-4. **18 Built-In Native JUCE Widgets + Extensible `ComponentRegistry`**: Drop-in `openui::RendererComponent` with a studio-dark `Theme`, unknown-component diagnostic fallback (`spec §10`), deferred async teardown of self-removing widgets (anti-UAF), reentrant FIFO effect queuing, and a 5-line API to register custom C++ controls.
-5. **Production-Hardened Native SSE Client (`openui::LlmStreamClient`)**: Zero-extra-dependency OpenAI-compatible SSE client (`POST /chat/completions`, `stream: true`) with per-request isolated chunk buffers, monotonic request generation tokens (rejecting stale async events across stop/restart), non-blocking cancellation, unexpected-disconnect and `finish_reason=length` truncation detection, response byte-cap protection, and instant zero-API-key offline replay.
+1. **Live LLM Streaming Patches (`pushPatchChunk` / `cancelPatchStream`)** use the current program (`currentSource()`) in follow-up prompts and merge complete lines into the active session. Widgets that remain present with the same stable ID and type keep their native instances. The demos restore the pre-patch source on cancellation, truncation (`finish_reason=length`), or network error.
+2. **Stable-ID Tree Reconciler (`openui::Reconciler`)** compares nodes by `(stable_id, type)` in framework-independent C++17, with bottom-up teardown, type replacement, deterministic duplicate-ID disambiguation, and checks to avoid redundant reparenting and resizing.
+3. **Hardened Rust ↔ C++17 C ABI Bridge (`bridge_c.h`)** uses `catch_unwind` at the FFI boundary and carries statement IDs, streaming `partial` flags, `$binding` values, indexed `Action` plans, validation rules, and `Effect` streams (`Event` / `Fetch` / `Wake` / `Redraw`).
+4. **18 Built-In Native JUCE Widgets + Extensible `ComponentRegistry`** ship with `openui::RendererComponent`, a studio-dark `Theme`, diagnostic fallback for unknown components (`spec §10`), deferred teardown of self-removing widgets, and reentrant FIFO effect queuing. Custom controls use a library spec and a native factory.
+5. **Hardened Native SSE Client (`openui::LlmStreamClient`)** streams OpenAI-compatible responses (`POST /chat/completions`, `stream: true`) with per-request buffers, generation tokens to reject stale events across restarts, cancellation, unexpected-disconnect and `finish_reason=length` truncation detection, and a response byte cap.
 
 ---
 
@@ -48,6 +46,8 @@ Using the MIT-licensed [`openui-lang`](https://github.com/wenod/openui-lang) Rus
     </td>
   </tr>
 </table>
+
+Morph maps Live LLM controls to one of five existing `MorphSynth` DSP slots by the first keyword substring match in the name, label, or binding (in priority order `sub`, `warmth`, `delay`, `tone`, `gain`, then fallback keywords), so `Warm Reverb` can match `warmth` before `delay`.
 
 Plus [`examples/minimal/main.cpp`](examples/minimal/main.cpp) (90-line copy-paste host) and [`examples/external-consumer/`](examples/external-consumer/CMakeLists.txt) (independent third-party CMake project verifying `add_subdirectory` with a pre-existing host JUCE target).
 
@@ -96,7 +96,7 @@ OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-4o-mini" ./build/openui_morph
 OPENAI_BASE_URL="http://localhost:11434/v1" OPENAI_MODEL="qwen2.5-coder:7b" ./build/openui_kitchen_sink
 ```
 
-Type a prompt such as *"Make this sound warmer and give me controls to adjust the ambience"* and click **Generate (LLM)**—tokens stream over SSE directly into `RendererComponent::pushPatchChunk()`, evolving the live native UI in place while existing knobs, user edits, and audio keep running.
+Type a prompt such as *"Make this sound warmer and give me controls to adjust the ambience"* and click **Generate (LLM)**. The demos pass SSE content to `RendererComponent::pushPatchChunk()` to update the live UI in place.
 
 ---
 
@@ -109,15 +109,35 @@ add_subdirectory(third_party/openui-juce)
 target_link_libraries(my_juce_app PRIVATE openui::juce)
 ```
 
+`renderer.registry().registerComponent(...)` only installs the native factory. To use `Knob(...)` in OpenUI Lang, extend the library spec and pass it to the `RendererComponent` constructor. In the JSON Schema, reference the type in `schema.properties` and `schema.$defs.Children.items.anyOf` and define its properties in `schema.$defs.Knob` in argument order. Set `components.Knob.signature` to match.
+
+This example uses a host-provided `MyCustomKnobAdapter` and `runApprovedHostTool`. See [Morph's `librarySpec()` and `registry()`](examples/morph/main.cpp) for a working implementation.
+
 ```cpp
 #include <openui_juce/openui_juce.h>
 
+juce::String librarySpec() {
+    auto spec = juce::JSON::parse(openui::defaultLibrarySpecJson());
+    auto defs = spec["schema"]["$defs"];
+    const auto ref = juce::JSON::parse(R"({"$ref":"#/$defs/Knob"})");
+    spec["schema"]["properties"].getDynamicObject()->setProperty("Knob", ref);
+    defs["Children"]["items"]["anyOf"].getArray()->add(ref);
+
+    auto knob = defs["Slider"].clone();
+    knob["properties"].getDynamicObject()->removeProperty("step");
+    defs.getDynamicObject()->setProperty("Knob", knob);
+    juce::var component(new juce::DynamicObject());
+    component.getDynamicObject()->setProperty("signature",
+        "Knob(name: string, label?: string, value?: $binding<number>, min?: number, max?: number, unit?: string)");
+    spec["components"].getDynamicObject()->setProperty("Knob", component);
+    return juce::JSON::toString(spec, true);
+}
+
 class MyComponent : public juce::Component {
-    openui::RendererComponent renderer;
+    openui::RendererComponent renderer{librarySpec()};
 
 public:
     MyComponent() {
-        // Extend the 18 built-in widgets with your own native JUCE control:
         renderer.registry().registerComponent(
             "Knob",
             [](const openui::UiNode& node, uint64_t token, const openui::RenderContext& ctx) {
@@ -132,9 +152,9 @@ public:
         };
 
         addAndMakeVisible(renderer);
-        renderer.pushChunk("root = Card([h, msg])\nh = Header(\"Live UI\")\n", false);
-        renderer.pushChunk("msg = Text(\"Streamed natively in C++17.\")\n", true);
-        // Later, stream a live LLM edit without destroying existing native controls:
+        renderer.pushChunk("root = Card([h, gainKnob])\nh = Header(\"Live UI\")\n", false);
+        renderer.pushChunk("$gain = 0.30\ngainKnob = Knob(\"gain\", \"Gain\", $gain, 0, 1, \"%\")\n", true);
+        // Later, stream a live LLM edit in place.
         // renderer.pushPatchChunk(sseDelta, isFinal);
     }
 
@@ -146,7 +166,7 @@ public:
 
 ## Native JUCE Widget Coverage Matrix
 
-All 18 built-in OpenUI widgets (plus spec §10 unknown-component fallback and host-registered extensions) are implemented natively in [`src/juce/builtins.cpp`](src/juce/builtins.cpp) using JUCE primitives—zero HTML/WebView:
+[`src/juce/builtins.cpp`](src/juce/builtins.cpp) implements the 18 built-in OpenUI widgets using JUCE primitives. The registry supplies the spec §10 fallback. The reuse examples below assume the widget keeps its stable ID and type and stays present across updates.
 
 | OpenUI Widget | Native JUCE Implementation | Reactive `$binding` / Form State | Actions / Rules | Partial Streaming & Reuse |
 |---|---|---|---|---|
@@ -160,24 +180,24 @@ All 18 built-in OpenUI widgets (plus spec §10 unknown-component fallback and ho
 | `Slider` | `juce::Slider` (linear) | Two-way `$binding` & unbound fields | Clamped `min`/`max`/`step` | Pointer & active drag preserved |
 | `Toggle` | `juce::ToggleButton` | Two-way `$binding` (`value`/`checked`) | — | Pointer & user toggle preserved |
 | `Select` | `juce::ComboBox` | Two-way `$binding` & unbound fields | String or `{label, value}` options | Selection preserved across updates |
-| *Unknown type* | Diagnostic fallback card (`spec §10`) | Displays type & props safely | Non-fatal | Never crashes on unknown LLM output |
-| *Host extensions* | `Knob`, `WaveformScope`, `LevelMeter` (`morph`) | Two-way `$binding` + lock-free DSP atomics | Mid-drag stream trigger | `same_ptr=YES` across replay & live patches |
+| *Unknown type* | Diagnostic card (`spec §10`) | Displays the component type | — | Non-fatal fallback for unregistered types |
+| *Host extensions* | `Knob`, `WaveformScope`, `LevelMeter` (`morph`) | Two-way `$binding` + lock-free DSP atomics | Mid-drag stream trigger | Gain retained its pointer (`same_ptr=YES`) during tested offline and live patches |
 
 ---
 
-## Stable-ID Reconciliation: Guarantees & Boundaries
+## Stable-ID Reconciliation and Instance Reuse
 
 `decodeSnapshotJson()` assigns every `UiNode` a deterministic ID in priority order:
 
-| Priority | Source | Generated ID | Continuity Guarantee |
+| Priority | Source | Generated ID | Reuse across updates |
 |---:|---|---|---|
-| 1 | OpenUI statement name (`gain = Knob(...)`) | `stmt:gain` | **Guaranteed** — exact `juce::Component` instance, active drag, focus & edits preserved across prepend, reorder, and live streaming patches |
-| 2 | Explicit `id` / `key` / `name` prop | `<parent>/key:<val>` | **Guaranteed within parent** — exact instance preserved across prepend & reorder |
-| 3 | Anonymous node (no statement, no key/name) | `<parent>/<Type>[<index>]` | **Positional fallback** (like React index keys): deterministic and crash-safe, but prepending shifts positional slots |
+| 1 | OpenUI statement name (`gain = Knob(...)`) | `stmt:gain` | The statement keeps its ID across prepends, reorders and streaming patches |
+| 2 | Explicit `id` / `key` / `name` prop | `<parent>/key:<val>` | The ID stays stable across prepends and reorders within the same parent |
+| 3 | Anonymous node (no statement, no key/name) | `<parent>/<Type>[<index>]` | **Positional fallback** — prepending shifts positional slots |
 
 **Explicit boundaries**:
-- **Conditions for instance reuse**: A native widget instance (and active drag/focus) is preserved when (1) its Stable-ID is kept, (2) its component type is unchanged, and (3) the node remains present in the tree across intermediate frames.
-- **Duplicate IDs**: Duplicate IDs anywhere in a tree are deterministically disambiguated (`#2`, `#3`, ...) to guarantee crash- and overwrite-safety rather than logical identity across arbitrary reordering.
+- The renderer **reuses a native widget** when (1) its stable ID is kept, (2) its component type is unchanged, and (3) the node remains present across intermediate frames. This allows active drags, focus and edits to survive updates.
+- **Duplicate IDs** receive deterministic suffixes (`#2`, `#3`, ...) to avoid collisions. Reordering duplicates can change which node receives each suffix.
 - **Type replacement & patch restore**: Changing a node's component type cleanly retires the old adapter via deferred async deletion and mounts the new widget. `cancelPatchStream()` / rejected final patches restore the pre-patch program source and reuse surviving stable-ID nodes (widgets removed mid-stream are recreated on restore, and host side effects are not transactionally rolled back).
 
 ---
@@ -208,7 +228,7 @@ All 18 built-in OpenUI widgets (plus spec §10 unknown-component fallback and ho
 - **2,815 simulated audio blocks**, **`sim_late_callbacks = 0`**, non-eliminated DSP energy checksum `122.900`
 
 ### 4. Real Audio Hardware Probe (macOS CoreAudio, built-in speaker)
-- Mid-drag `Tone` insert: **`0.723 ms`** parse-to-layout, `blocks = 187 -> 1426`, **`xruns = 0,0`**, audible verification confirmed zero dropouts or clicks.
+- Mid-drag `Tone` insert: **`0.723 ms`** parse-to-layout, `blocks = 187 -> 1426`, **`xruns = 0,0`**. No dropouts or clicks were heard during this run.
 
 ---
 
@@ -222,7 +242,7 @@ ctest --test-dir build --output-on-failure -V
 ./build/openui_minimal --self-test && ./build/openui_kitchen_sink --self-test && ./build/openui_morph --self-test
 ```
 
-| Layer | Suite | Result | What It Proves |
+| Layer | Suite | Result | Coverage |
 |---|---|---:|---|
 | **1. Rust C ABI Bridge** | `bridge_tests.rs` | **14 / 14 PASS** | FFI safety, panic boundary, 1-char vs batch, bindings, queries/mutations/wake, streaming patches + rollback, rules |
 | **1. Official OpenUI 1.0 Conformance** | `conformance_bridge.rs` | **57 / 59 PASS** (2 skip, 0 fail) | Runtime/bridge evaluation across all 8 fixture areas + **12 / 12 interactions** (2 skipped `@Upper` custom function fixtures not exposed by `openui-lang 0.1.1`) |
@@ -235,8 +255,8 @@ ctest --test-dir build --output-on-failure -V
 ## Known Limitations
 
 - **Custom `@Function` hooks (`@Upper`, etc.)**: `openui-lang 0.1.1`'s `Runtime` does not expose a host callback for custom pure functions (2 of 59 conformance fixtures skipped explicitly, 0 failures).
-- **Standalone desktop focus**: Examples are standalone JUCE desktop applications; VST3/AU/AAX plugin wrappers are not included in this release, though `RendererComponent` embeds cleanly inside any `juce::AudioProcessorEditor`.
-- **No dynamic code execution**: Generated output is strictly declarative OpenUI Lang; queries and mutations never execute while streaming and always require host approval in `onToolFetch`.
+- **Standalone desktop focus** — Examples are standalone JUCE desktop applications. Hosts can embed `RendererComponent` in a `juce::AudioProcessorEditor`. This release includes no VST3/AU/AAX plugin wrappers.
+- **Host tool execution** — Generated output is declarative OpenUI Lang. The renderer forwards query and mutation requests to `onToolFetch`, where the host decides which tools to run.
 
 ---
 

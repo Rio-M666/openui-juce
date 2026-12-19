@@ -720,7 +720,7 @@ struct Morph final : juce::Component, private juce::Timer {
 
     Morph(bool simulate, bool hasDisplay)
         : audio(simulate, hasDisplay), renderer(librarySpec(), registry(audio.synth, [this] {
-            if (stage == 1 && !due)
+            if (stage == 1 && !due && !isLiveLlmActive())
                 schedule();
         })) {
         for (auto* button : {&step, &automatic, &replay, &mute, &generate}) {
@@ -764,10 +764,14 @@ struct Morph final : juce::Component, private juce::Timer {
         step.setColour(juce::TextButton::buttonColourId, theme.accent);
         step.setColour(juce::TextButton::textColourOffId, theme.accentText);
         step.onClick = [this] {
+            if (isLiveLlmActive())
+                return;
             due = 0;
             pushNext();
         };
         automatic.onClick = [this] {
+            if (isLiveLlmActive())
+                return;
             if (due) {
                 due = 0;
                 automatic.setButtonText("Auto Stream");
@@ -834,12 +838,27 @@ struct Morph final : juce::Component, private juce::Timer {
         stopTimer();
     }
 
+    bool isLiveLlmActive() const {
+        return liveLlmMode || llm.isStreaming() || llmPatchActive;
+    }
+
     void cancelActiveLlm() {
         llm.cancel();
         if (llmPatchActive) {
             llmPatchActive = false;
             renderer.cancelPatchStream();
         }
+    }
+
+    void enterLiveLlmMode() {
+        due = 0;
+        cancelActiveLlm();
+        liveLlmMode = true;
+        step.setEnabled(false);
+        automatic.setEnabled(false);
+        automatic.setButtonText("Auto Stream");
+        llmGotContent = false;
+        llmThinkingChunks = 0;
     }
 
     void startLiveLlm() {
@@ -853,12 +872,14 @@ struct Morph final : juce::Component, private juce::Timer {
         const auto userPrompt = promptInput.getText().trim();
         if (userPrompt.isEmpty())
             return;
-        due = 0;
-        automatic.setButtonText("Auto Stream");
-        cancelActiveLlm();
-        liveLlmMode = true;
-        llmGotContent = false;
-        llmThinkingChunks = 0;
+        const bool wasLive = liveLlmMode;
+        const double previousDue = due;
+        const bool stepWasEnabled = step.isEnabled();
+        const bool automaticWasEnabled = automatic.isEnabled();
+        const auto previousAutoText = automatic.getButtonText();
+        const bool previousGotContent = llmGotContent;
+        const int previousThinkingChunks = llmThinkingChunks;
+        enterLiveLlmMode();
         const auto existingSource = renderer.currentSource();
         hostMessage = "Connecting to " + config.model + " (existing UI & audio stay live)...";
         // Stream an incremental OpenUI patch onto the live session so existing widgets
@@ -872,8 +893,12 @@ struct Morph final : juce::Component, private juce::Timer {
             "defined in the live program below OR newly defined in your output (never leave unresolved references!). "
             "Keep the UI compact (no long explanatory Text blocks) so WaveformScope, LevelMeter, all Knobs, Toggle, and preset Buttons "
             "fit cleanly in a single desktop window without vertical clipping. "
-            "Use Knob (0..1 range) or Slider bound to $vars for audio parameters (gain, tone, sub, delay/ambience, drive/warmth), "
-            "Toggle for analog warmth, and Button with @Set(...) for presets. Choose sensible values matching the user's request.";
+            "Prefer the five MorphSynth DSP parameter names: gain (output level), tone (oscillator pitch/brightness), "
+            "sub (sub-octave mix), delay (stereo feedback delay mix), and warmth (soft-clip saturation drive and toggle). "
+            "Morph checks the name, label, and binding for keyword substrings in priority order "
+            "(sub, warmth, delay, tone, gain, then fallback keywords), so Warm Reverb can match warmth before delay. "
+            "Use Knob (0..1 range) or Slider bound to $vars, Toggle for warmth, and Button with @Set(...) for presets. "
+            "Choose sensible values matching the user's request.";
         const auto& snapBefore = renderer.lastSnapshot();
         if (!snapBefore.unresolved.empty()) {
             juce::StringArray missing;
@@ -959,6 +984,13 @@ struct Morph final : juce::Component, private juce::Timer {
             openui::messageThreadDispatcher()
         });
         if (!started) {
+            liveLlmMode = wasLive;
+            due = previousDue;
+            step.setEnabled(stepWasEnabled);
+            automatic.setEnabled(automaticWasEnabled);
+            automatic.setButtonText(previousAutoText);
+            llmGotContent = previousGotContent;
+            llmThinkingChunks = previousThinkingChunks;
             generate.setButtonText("Generate (LLM)");
             hostMessage = "Could not start LLM stream.";
         }
@@ -975,13 +1007,15 @@ struct Morph final : juce::Component, private juce::Timer {
     }
 
     void schedule() {
+        if (isLiveLlmActive())
+            return;
         due = juce::Time::getMillisecondCounterHiRes() + (stage == 1 ? 600 : 800);
         automatic.setButtonText("Pause");
         repaint(code);
     }
 
     void pushNext() {
-        if (stage == std::size(chunks))
+        if (isLiveLlmActive() || stage == std::size(chunks))
             return;
         const auto chunk = String::fromUTF8(chunks[stage++]);
         const bool final = stage == std::size(chunks);
@@ -1008,7 +1042,7 @@ struct Morph final : juce::Component, private juce::Timer {
     void timerCallback() override {
         if (audio.manager && baselineXRuns < 0 && audio.synth.blocks.load(std::memory_order_relaxed) >= 16)
             baselineXRuns = audio.manager->getXRunCount();
-        if (due && juce::Time::getMillisecondCounterHiRes() >= due)
+        if (due && !isLiveLlmActive() && juce::Time::getMillisecondCounterHiRes() >= due)
             pushNext();
         repaint(telemetry);
     }
@@ -1270,15 +1304,12 @@ int selfTest() {
         check();
         require(app.stage == 1 && !app.find("toneKnob") && synth.muted.load()
                 && !synth.warmth.load() && synth.blocks.load() > before, "Replay reset audio");
-        app.step.onClick();
-        app.step.onClick();
-        check();
-        require(app.stage == 3 && app.sameGain() && !app.due, "Manual stream");
 
-        // Verify Mid-drag Live LLM Streaming Patch preserves Gain pointer, active drag,
-        // user-edited $gain, and live audio while adding new AI-generated controls!
-        {
-            app.liveLlmMode = true;
+        // Gain だけの初期状態と完成後の両方で、ドラッグ中にパッチを適用する。
+        const auto testLivePatch = [&](size_t expectedStage) {
+            app.enterLiveLlmMode();
+            require(!app.due && !app.step.isEnabled() && !app.automatic.isEnabled()
+                    && app.automatic.getButtonText() == "Auto Stream", "Live LLM offline controls");
             auto* liveGain = dynamic_cast<Knob*>(app.find("gainKnob"));
             require(liveGain != nullptr, "Missing liveGain before LLM patch");
             const auto patchStart = liveGain->getLocalBounds().getCentre().toFloat();
@@ -1293,12 +1324,33 @@ int selfTest() {
             liveGain->mouseDrag(patchMouse(0.35f)); // 0.30 + 0.35 = 0.65
             const double draggedGain = liveGain->getValue();
             require(std::abs(draggedGain - 0.65) < 1e-4, "Mid-drag gain setup");
+            require(app.due == 0, "Live LLM Gain drag scheduled an offline chunk");
 
             const auto blocksBeforePatch = synth.blocks.load();
+            app.llmPatchActive = true;
             renderer.pushPatchChunk("$gain = 0.15\n$drive = 0.75\n", false);
+            app.automatic.onClick();
+            app.step.onClick();
+            require(!app.due && app.stage == expectedStage, "Offline controls advanced during Live LLM patch");
+            app.pushNext();
+            require(app.stage == expectedStage && !app.due, "pushNext advanced during Live LLM patch");
+            app.schedule();
+            require(app.stage == expectedStage && !app.due, "schedule queued a chunk during Live LLM patch");
+            {
+                // 予約が残って期限を過ぎた場合も、パッチ中にオフラインのチャンクを送らない。
+                const juce::ScopedValueSetter<double> expired(app.due, -1.0);
+                app.timerCallback();
+            }
+            require(app.stage == expectedStage, "Offline timer advanced during Live LLM patch");
             renderer.pushPatchChunk("driveKnob = Knob(\"drive\", \"Tube Drive\", $drive, 0, 1, \"%\")\n", false);
-            renderer.pushPatchChunk("controls = Row([gainKnob, toneKnob, subKnob, delayKnob, driveKnob])\n", true);
+            app.llmPatchActive = false;
+            renderer.pushPatchChunk(expectedStage == 1
+                ? "root = Stack([header, monitors, rack], \"vertical\", 12)\n"
+                  "controls = Row([gainKnob, driveKnob])\n"
+                : "controls = Row([gainKnob, toneKnob, subKnob, delayKnob, driveKnob])\n", true);
             check();
+            require(frame.unresolved.empty(), "Live LLM patch left unresolved references");
+            require(app.stage == expectedStage && !app.due, "Live LLM patch advanced offline stream");
             require(app.find("gainKnob") == liveGain && app.sameGain(), "Live LLM patch replaced gainKnob");
             require(liveGain->getThumbBeingDragged() == 0, "Live LLM patch dropped active drag");
             require(std::abs(double(frame.state["$gain"]) - 0.65) < 1e-4 && std::abs(synth.gain.load() - 0.65f) < 1e-4f,
@@ -1308,7 +1360,23 @@ int selfTest() {
             liveGain->mouseUp(patchMouse(0.35f));
             std::this_thread::sleep_for(15ms);
             require(synth.blocks.load() > blocksBeforePatch, "Audio stalled during Live LLM patch");
-        }
+
+            app.llmPatchActive = true;
+            renderer.pushPatchChunk("preview = Text(\"Preview\")\ncontrols = Row([gainKnob, preview])\n", false);
+            require(frame.streaming && app.find("preview"), "Missing in-progress patch before Replay");
+            app.replay.onClick();
+            check();
+            require(!app.isLiveLlmActive() && !app.find("preview") && app.stage == 1 && !app.due
+                    && app.step.isEnabled() && app.automatic.isEnabled(), "Replay during Live LLM patch");
+        };
+        app.automatic.onClick();
+        require(app.due != 0, "Auto Stream did not schedule before Live LLM");
+        testLivePatch(1);
+        app.step.onClick();
+        app.step.onClick();
+        check();
+        require(app.stage == 3 && app.sameGain() && !app.due, "Manual stream");
+        testLivePatch(3);
 
         // Verify Live LLM-style UI (built-in Sliders, custom ranges, aliased names) drives DSP atomics.
         app.liveLlmMode = true;
